@@ -260,6 +260,10 @@ fn read_quota_overview_with_storage(
             total_remaining_tokens: (api_key_stats.total_limit_tokens > 0)
                 .then_some(api_key_stats.total_remaining_tokens),
             estimated_cost_usd: api_key_stats.estimated_cost_usd.max(0.0),
+            total_limit_usd: (api_key_stats.total_limit_usd > 0.0)
+                .then_some(api_key_stats.total_limit_usd),
+            total_remaining_usd: (api_key_stats.total_limit_usd > 0.0)
+                .then_some(api_key_stats.total_remaining_usd),
         },
         aggregate_api: QuotaAggregateApiOverviewResult {
             source_count: aggregate_stats.source_count,
@@ -1310,16 +1314,39 @@ fn read_quota_source_list_with_storage(storage: &Storage) -> Result<QuotaSourceL
             .map(|item| item.total_tokens.max(0))
             .unwrap_or(0);
         let limit = key.quota_limit_tokens;
+        let cost_limit = key.quota_limit_usd;
+        let used_cost = usage_map
+            .get(key.id.as_str())
+            .map(|item| item.estimated_cost_usd.max(0.0))
+            .unwrap_or(0.0);
+        let money_only = limit.is_none() && cost_limit.is_some();
         items.push(QuotaSourceSummary {
             id: key.id.clone(),
             kind: "api_key".to_string(),
             name: key_display_name(&key.id, key.name.as_deref()),
             status: key.status,
-            metric_kind: "token_limit".to_string(),
-            remaining: limit.map(|value| value.saturating_sub(used) as f64),
-            total: limit.map(|value| value as f64),
-            used: Some(used as f64),
-            unit: Some("token".to_string()),
+            metric_kind: if money_only {
+                "money_limit"
+            } else {
+                "token_limit"
+            }
+            .to_string(),
+            remaining: if money_only {
+                cost_limit.map(|value| (value - used_cost).max(0.0))
+            } else {
+                limit.map(|value| value.saturating_sub(used) as f64)
+            },
+            total: if money_only {
+                cost_limit
+            } else {
+                limit.map(|value| value as f64)
+            },
+            used: if money_only {
+                Some(used_cost)
+            } else {
+                Some(used as f64)
+            },
+            unit: Some(if money_only { "USD" } else { "token" }.to_string()),
             models: key.model_slug.into_iter().collect(),
             provider: None,
             captured_at: key.last_used_at,

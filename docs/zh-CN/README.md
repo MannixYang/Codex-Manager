@@ -55,6 +55,7 @@
 | 如果你现在要做什么 | 建议先看 |
 | --- | --- |
 | 跑起来项目、部署 service/web、处理 macOS 首启 | [运行与部署指南](report/运行与部署指南.md) |
+| 将源码版部署到公网域名并配置 systemd/Nginx/HTTPS | [api 域名部署说明](../../deploy/api域名部署说明.md) |
 | 配置 Codex CLI / ccswitch 的 `auth.json` 与 `config.toml` | [运行与部署指南](report/运行与部署指南.md#通过-ccswitch-接入) |
 | 不登陆 Codex，使用 ChatGPT `/api/auth/session` 导入账号 | [不登陆 Codex 使用 ChatGPT 的 /api/auth/session 在软件中的使用](report/不登陆Codex使用ChatGPT-auth-session导入账号.md) |
 | 配环境变量、数据库、端口、代理、监听地址 | [环境变量与运行配置说明](report/环境变量与运行配置说明.md) |
@@ -84,6 +85,7 @@
 | 文档 | 作用 |
 | --- | --- |
 | [运行与部署指南.md](report/运行与部署指南.md) | 首次启动、Service 版、Docker、macOS 首启 |
+| [api域名部署说明.md](../../deploy/api域名部署说明.md) | 公网域名、systemd、Nginx、Let's Encrypt 与运维命令 |
 | [环境变量与运行配置说明.md](report/环境变量与运行配置说明.md) | 统一查看所有运行配置、默认值与作用 |
 | [FAQ与账号命中规则.md](report/FAQ与账号命中规则.md) | 常见问题、账号命中与日志排障 |
 | [不登陆Codex使用ChatGPT-auth-session导入账号.md](report/不登陆Codex使用ChatGPT-auth-session导入账号.md) | 通过 ChatGPT `/api/auth/session` JSON 批量导入账号 |

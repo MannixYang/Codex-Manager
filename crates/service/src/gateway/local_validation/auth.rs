@@ -75,8 +75,8 @@ pub(super) fn load_active_api_key(
         ));
     }
 
-    if let Some(limit) = storage
-        .find_api_key_quota_limit(&api_key.id)
+    if let Some(limits) = storage
+        .find_api_key_quota_limits(&api_key.id)
         .map_err(|err| {
             super::LocalValidationError::new(
                 500,
@@ -87,34 +87,68 @@ pub(super) fn load_active_api_key(
             )
         })?
     {
-        let used = storage
-            .api_key_total_token_usage(&api_key.id)
-            .map_err(|err| {
-                super::LocalValidationError::new(
-                    500,
+        if let Some(limit) = limits.quota_limit_tokens {
+            let used = storage
+                .api_key_total_token_usage(&api_key.id)
+                .map_err(|err| {
+                    super::LocalValidationError::new(
+                        500,
+                        crate::gateway::bilingual_error(
+                            "读取用量失败",
+                            format!("read api key usage failed: {err}"),
+                        ),
+                    )
+                })?;
+            if used >= limit {
+                if debug {
+                    log::warn!(
+                        "event=gateway_auth_quota_exhausted path={} status=429 key_id={} used={} limit={}",
+                        request_url,
+                        api_key.id,
+                        used,
+                        limit
+                    );
+                }
+                return Err(super::LocalValidationError::new(
+                    429,
                     crate::gateway::bilingual_error(
-                        "读取用量失败",
-                        format!("read api key usage failed: {err}"),
+                        "API Key 额度已用尽",
+                        format!("api key quota exhausted: used {used}, limit {limit}"),
                     ),
-                )
-            })?;
-        if limit > 0 && used >= limit {
-            if debug {
-                log::warn!(
-                    "event=gateway_auth_quota_exhausted path={} status=429 key_id={} used={} limit={}",
-                    request_url,
-                    api_key.id,
-                    used,
-                    limit
-                );
+                ));
             }
-            return Err(super::LocalValidationError::new(
-                429,
-                crate::gateway::bilingual_error(
-                    "API Key 额度已用尽",
-                    format!("api key quota exhausted: used {used}, limit {limit}"),
-                ),
-            ));
+        }
+
+        if let Some(limit) = limits.quota_limit_usd {
+            let used = storage
+                .api_key_total_estimated_cost_usd(&api_key.id)
+                .map_err(|err| {
+                    super::LocalValidationError::new(
+                        500,
+                        crate::gateway::bilingual_error(
+                            "读取金额用量失败",
+                            format!("read api key cost usage failed: {err}"),
+                        ),
+                    )
+                })?;
+            if used >= limit {
+                if debug {
+                    log::warn!(
+                        "event=gateway_auth_cost_quota_exhausted path={} status=429 key_id={} used_usd={:.6} limit_usd={:.6}",
+                        request_url,
+                        api_key.id,
+                        used,
+                        limit
+                    );
+                }
+                return Err(super::LocalValidationError::new(
+                    429,
+                    crate::gateway::bilingual_error(
+                        "API Key 金额额度已用尽",
+                        format!("api key cost quota exhausted: used ${used:.6}, limit ${limit:.6}"),
+                    ),
+                ));
+            }
         }
     }
 

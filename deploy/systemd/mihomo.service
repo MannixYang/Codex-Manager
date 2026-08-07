@@ -1,0 +1,23 @@
+[Unit]
+Description=Mihomo local proxy service
+Wants=network-online.target
+After=network-online.target
+Before=codexmanager.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root/.config/mihomo
+ExecStart=/root/.local/bin/mihomo -d /root/.config/mihomo
+Restart=always
+RestartSec=5s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+UMask=0077
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

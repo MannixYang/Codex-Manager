@@ -5,6 +5,8 @@ export interface QuotaOverviewResult {
     totalLimitTokens: number | null;
     totalUsedTokens: number;
     totalRemainingTokens: number | null;
+    totalLimitUsd: number | null;
+    totalRemainingUsd: number | null;
     estimatedCostUsd: number;
   };
   aggregateApi: {
@@ -100,8 +102,10 @@ export interface QuotaApiKeyUsageItem {
   name: string | null;
   modelSlug: string | null;
   quotaLimitTokens: number | null;
+  quotaLimitUsd: number | null;
   usedTokens: number;
   remainingTokens: number | null;
+  remainingUsd: number | null;
   estimatedCostUsd: number;
   models: QuotaApiKeyModelUsageItem[];
 }

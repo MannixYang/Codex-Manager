@@ -332,6 +332,7 @@ pub struct ApiKeySummary {
     pub account_group_filter: Option<String>,
     pub aggregate_api_url: Option<String>,
     pub quota_limit_tokens: Option<i64>,
+    pub quota_limit_usd: Option<f64>,
     pub client_type: String,
     pub protocol_type: String,
     pub auth_scheme: String,
@@ -371,6 +372,8 @@ pub struct QuotaApiKeyOverviewResult {
     pub total_used_tokens: i64,
     pub total_remaining_tokens: Option<i64>,
     pub estimated_cost_usd: f64,
+    pub total_limit_usd: Option<f64>,
+    pub total_remaining_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -488,8 +491,10 @@ pub struct QuotaApiKeyUsageItem {
     pub name: Option<String>,
     pub model_slug: Option<String>,
     pub quota_limit_tokens: Option<i64>,
+    pub quota_limit_usd: Option<f64>,
     pub used_tokens: i64,
     pub remaining_tokens: Option<i64>,
+    pub remaining_usd: Option<f64>,
     pub estimated_cost_usd: f64,
     pub models: Vec<QuotaApiKeyModelUsageItem>,
 }

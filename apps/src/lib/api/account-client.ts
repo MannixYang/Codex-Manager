@@ -909,6 +909,7 @@ export const accountClient = {
         accountPlanFilter: params.accountPlanFilter || null,
         accountGroupFilter: params.accountGroupFilter || null,
         quotaLimitTokens: params.quotaLimitTokens ?? null,
+        quotaLimitUsd: params.quotaLimitUsd ?? null,
         customKey: params.customKey || null,
       })
     );

@@ -47,7 +47,8 @@ const API_KEY_SUMMARY_SELECT_SQL: &str = "SELECT
     p.upstream_base_url,
     p.static_headers_json,
     k.status,
-    q.quota_limit_tokens,
+    NULLIF(q.quota_limit_tokens, 0),
+    NULLIF(q.quota_limit_usd, 0.0),
     k.created_at,
     k.last_used_at
  FROM api_keys k
@@ -55,20 +56,21 @@ const API_KEY_SUMMARY_SELECT_SQL: &str = "SELECT
  LEFT JOIN aggregate_apis a ON a.id = k.aggregate_api_id
  LEFT JOIN api_key_quota_limits q
    ON q.key_id = k.id
-  AND q.quota_limit_tokens > 0";
+  AND (q.quota_limit_tokens > 0 OR q.quota_limit_usd > 0)";
 
 const API_KEY_QUOTA_SUMMARY_SELECT_SQL: &str = "SELECT
     k.id,
     k.name,
     COALESCE(p.default_model, k.model_slug) AS model_slug,
     k.status,
-    q.quota_limit_tokens,
+    NULLIF(q.quota_limit_tokens, 0),
+    NULLIF(q.quota_limit_usd, 0.0),
     k.last_used_at
  FROM api_keys k
  LEFT JOIN api_key_profiles p ON p.key_id = k.id
  LEFT JOIN api_key_quota_limits q
    ON q.key_id = k.id
-  AND q.quota_limit_tokens > 0";
+  AND (q.quota_limit_tokens > 0 OR q.quota_limit_usd > 0)";
 
 const API_KEY_CODEX_PROFILE_CANDIDATE_SELECT_SQL: &str = "SELECT
     k.id,
@@ -1106,8 +1108,9 @@ fn map_api_key_summary_row(row: &Row<'_>) -> Result<ApiKeyListSummary> {
         static_headers_json: row.get(14)?,
         status: row.get(15)?,
         quota_limit_tokens: row.get(16)?,
-        created_at: row.get(17)?,
-        last_used_at: row.get(18)?,
+        quota_limit_usd: row.get(17)?,
+        created_at: row.get(18)?,
+        last_used_at: row.get(19)?,
     })
 }
 
@@ -1118,7 +1121,8 @@ fn map_api_key_quota_summary_row(row: &Row<'_>) -> Result<ApiKeyQuotaSummary> {
         model_slug: row.get(2)?,
         status: row.get(3)?,
         quota_limit_tokens: row.get(4)?,
-        last_used_at: row.get(5)?,
+        quota_limit_usd: row.get(5)?,
+        last_used_at: row.get(6)?,
     })
 }
 

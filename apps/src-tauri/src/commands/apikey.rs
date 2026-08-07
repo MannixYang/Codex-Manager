@@ -153,6 +153,7 @@ pub async fn service_apikey_create(
     account_plan_filter: Option<String>,
     account_group_filter: Option<String>,
     quota_limit_tokens: Option<i64>,
+    quota_limit_usd: Option<f64>,
     custom_key: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let params = serde_json::json!({
@@ -168,6 +169,7 @@ pub async fn service_apikey_create(
       "accountPlanFilter": account_plan_filter,
       "accountGroupFilter": account_group_filter,
       "quotaLimitTokens": quota_limit_tokens,
+      "quotaLimitUsd": quota_limit_usd,
       "customKey": custom_key,
     });
     rpc_call_in_background("apikey/create", addr, Some(params)).await
@@ -210,6 +212,8 @@ struct ApiKeyUpdateRpcPayload {
     has_account_group_filter: bool,
     quota_limit_tokens: Option<i64>,
     has_quota_limit_tokens: bool,
+    quota_limit_usd: Option<f64>,
+    has_quota_limit_usd: bool,
 }
 
 impl ApiKeyUpdateRpcPayload {
@@ -271,6 +275,12 @@ impl ApiKeyUpdateRpcPayload {
                 serde_json::json!(self.quota_limit_tokens),
             );
         }
+        if self.has_quota_limit_usd {
+            params.insert(
+                "quotaLimitUsd".to_string(),
+                serde_json::json!(self.quota_limit_usd),
+            );
+        }
         serde_json::Value::Object(params)
     }
 }
@@ -280,6 +290,13 @@ fn resolve_has_quota_limit_tokens(
     explicit_presence: Option<bool>,
 ) -> bool {
     explicit_presence.unwrap_or(quota_limit_tokens.is_some())
+}
+
+fn resolve_has_quota_limit_usd(
+    quota_limit_usd: Option<f64>,
+    explicit_presence: Option<bool>,
+) -> bool {
+    explicit_presence.unwrap_or(quota_limit_usd.is_some())
 }
 
 fn resolve_has_account_group_filter(
@@ -341,6 +358,8 @@ pub async fn service_apikey_update_model(
     has_account_group_filter: Option<bool>,
     quota_limit_tokens: Option<i64>,
     has_quota_limit_tokens: Option<bool>,
+    quota_limit_usd: Option<f64>,
+    has_quota_limit_usd: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let has_name = resolve_has_name(name.as_deref(), has_name);
     let has_model_config = resolve_has_model_config(
@@ -361,6 +380,7 @@ pub async fn service_apikey_update_model(
     );
     let has_quota_limit_tokens =
         resolve_has_quota_limit_tokens(quota_limit_tokens, has_quota_limit_tokens);
+    let has_quota_limit_usd = resolve_has_quota_limit_usd(quota_limit_usd, has_quota_limit_usd);
     let params = ApiKeyUpdateRpcPayload {
         key_id,
         name,
@@ -380,6 +400,8 @@ pub async fn service_apikey_update_model(
         has_account_group_filter,
         quota_limit_tokens,
         has_quota_limit_tokens,
+        quota_limit_usd,
+        has_quota_limit_usd,
     }
     .into_value();
     rpc_call_in_background("apikey/updateModel", addr, Some(params)).await
@@ -452,7 +474,8 @@ pub async fn service_apikey_enable(
 mod tests {
     use super::{
         resolve_has_account_group_filter, resolve_has_model_config, resolve_has_name,
-        resolve_has_quota_limit_tokens, resolve_has_routing_config, ApiKeyUpdateRpcPayload,
+        resolve_has_quota_limit_tokens, resolve_has_quota_limit_usd, resolve_has_routing_config,
+        ApiKeyUpdateRpcPayload,
     };
 
     #[test]
@@ -607,6 +630,38 @@ mod tests {
         .into_value();
         assert!(cleared
             .get("quotaLimitTokens")
+            .is_some_and(serde_json::Value::is_null));
+    }
+
+    #[test]
+    fn api_key_update_payload_preserves_cost_quota_field_presence() {
+        assert!(resolve_has_quota_limit_usd(Some(12.5), None));
+        assert!(!resolve_has_quota_limit_usd(None, None));
+        assert!(resolve_has_quota_limit_usd(None, Some(true)));
+
+        let updated = ApiKeyUpdateRpcPayload {
+            key_id: "key-1".to_string(),
+            quota_limit_usd: Some(12.5),
+            has_quota_limit_usd: true,
+            ..Default::default()
+        }
+        .into_value();
+        assert_eq!(
+            updated
+                .get("quotaLimitUsd")
+                .and_then(serde_json::Value::as_f64),
+            Some(12.5)
+        );
+
+        let cleared = ApiKeyUpdateRpcPayload {
+            key_id: "key-1".to_string(),
+            quota_limit_usd: None,
+            has_quota_limit_usd: true,
+            ..Default::default()
+        }
+        .into_value();
+        assert!(cleared
+            .get("quotaLimitUsd")
             .is_some_and(serde_json::Value::is_null));
     }
 }

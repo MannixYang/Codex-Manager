@@ -153,8 +153,9 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
                 None
             };
             let quota_limit_tokens = super::i64_param(req, "quotaLimitTokens");
+            let quota_limit_usd = super::f64_param(req, "quotaLimitUsd");
             let custom_key = super::string_param(req, "customKey");
-            let created = apikey_create::create_api_key(
+            let created = apikey_create::create_api_key_with_quota(
                 name,
                 model_slug,
                 reasoning_effort,
@@ -167,6 +168,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
                 account_plan_filter,
                 account_group_filter,
                 quota_limit_tokens,
+                quota_limit_usd,
                 custom_key,
             )
             .and_then(|result| {
@@ -330,6 +332,8 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
             let account_group_filter = super::string_param(req, "accountGroupFilter");
             let has_quota_limit_tokens =
                 params.is_some_and(|params| params.contains_key("quotaLimitTokens"));
+            let has_quota_limit_usd =
+                params.is_some_and(|params| params.contains_key("quotaLimitUsd"));
             let update_model_config = params.is_some_and(|params| {
                 params.contains_key("modelSlug")
                     || params.contains_key("reasoningEffort")
@@ -344,8 +348,9 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
             let update_account_group_filter = actor.is_admin()
                 && params.is_some_and(|params| params.contains_key("accountGroupFilter"));
             let quota_limit_tokens = super::i64_param(req, "quotaLimitTokens");
+            let quota_limit_usd = super::f64_param(req, "quotaLimitUsd");
             super::ok_or_error(ensure_api_key_access(actor, key_id).and_then(|_| {
-                apikey_update_model::update_api_key_model(
+                apikey_update_model::update_api_key_model_with_quota(
                     key_id,
                     name,
                     has_name,
@@ -388,6 +393,8 @@ pub(super) fn try_handle(req: &JsonRpcRequest, actor: &RpcActor) -> Option<JsonR
                     update_account_group_filter,
                     has_quota_limit_tokens,
                     quota_limit_tokens,
+                    has_quota_limit_usd,
+                    quota_limit_usd,
                 )
             }))
         }

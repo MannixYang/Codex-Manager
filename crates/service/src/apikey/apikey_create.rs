@@ -75,6 +75,7 @@ fn resolve_platform_key(storage: &Storage, custom_key: Option<String>) -> Result
 ///
 /// # 返回
 /// 返回函数执行结果
+#[allow(dead_code)]
 pub(crate) fn create_api_key(
     name: Option<String>,
     model_slug: Option<String>,
@@ -88,6 +89,40 @@ pub(crate) fn create_api_key(
     account_plan_filter: Option<String>,
     account_group_filter: Option<String>,
     quota_limit_tokens: Option<i64>,
+    custom_key: Option<String>,
+) -> Result<ApiKeyCreateResult, String> {
+    create_api_key_with_quota(
+        name,
+        model_slug,
+        reasoning_effort,
+        service_tier,
+        protocol_type,
+        upstream_base_url,
+        static_headers_json,
+        rotation_strategy,
+        aggregate_api_id,
+        account_plan_filter,
+        account_group_filter,
+        quota_limit_tokens,
+        None,
+        custom_key,
+    )
+}
+
+pub(crate) fn create_api_key_with_quota(
+    name: Option<String>,
+    model_slug: Option<String>,
+    reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+    protocol_type: Option<String>,
+    upstream_base_url: Option<String>,
+    static_headers_json: Option<String>,
+    rotation_strategy: Option<String>,
+    aggregate_api_id: Option<String>,
+    account_plan_filter: Option<String>,
+    account_group_filter: Option<String>,
+    quota_limit_tokens: Option<i64>,
+    quota_limit_usd: Option<f64>,
     custom_key: Option<String>,
 ) -> Result<ApiKeyCreateResult, String> {
     // 创建平台 Key 并写入存储
@@ -153,7 +188,9 @@ pub(crate) fn create_api_key(
             "persist api key account group filter failed: {err}"
         ));
     }
-    if let Err(err) = storage.upsert_api_key_quota_limit(&key_id, quota_limit_tokens) {
+    if let Err(err) =
+        storage.upsert_api_key_quota_limits(&key_id, quota_limit_tokens, quota_limit_usd)
+    {
         let _ = storage.delete_api_key(&key_id);
         return Err(format!("persist api key quota limit failed: {err}"));
     }

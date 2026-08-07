@@ -726,6 +726,14 @@ pub struct ApiKeyQuotaOverviewStats {
     pub total_used_tokens: i64,
     pub total_remaining_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub total_limit_usd: f64,
+    pub total_remaining_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiKeyQuotaLimits {
+    pub quota_limit_tokens: Option<i64>,
+    pub quota_limit_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1232,6 +1240,7 @@ pub struct ApiKeyListSummary {
     pub static_headers_json: Option<String>,
     pub status: String,
     pub quota_limit_tokens: Option<i64>,
+    pub quota_limit_usd: Option<f64>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
 }
@@ -1243,6 +1252,7 @@ pub struct ApiKeyQuotaSummary {
     pub model_slug: Option<String>,
     pub status: String,
     pub quota_limit_tokens: Option<i64>,
+    pub quota_limit_usd: Option<f64>,
     pub last_used_at: Option<i64>,
 }
 
@@ -2265,6 +2275,11 @@ impl Storage {
         self.apply_sql_migration(
             "128_login_sessions_group_name",
             include_str!("../../migrations/128_login_sessions_group_name.sql"),
+        )?;
+        self.apply_sql_or_compat_migration(
+            "129_api_key_quota_usd",
+            include_str!("../../migrations/129_api_key_quota_usd.sql"),
+            |s| s.ensure_api_key_quota_limits_table(),
         )?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_account_group_filter_column()?;

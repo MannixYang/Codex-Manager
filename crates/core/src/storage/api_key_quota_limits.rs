@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use rusqlite::{params_from_iter, OptionalExtension, Result};
 
 use super::key_id_filters::{key_id_in_clause, normalize_key_ids, SQLITE_IN_CLAUSE_BATCH_SIZE};
-use super::{now_ts, ApiKeyQuotaOverviewStats, Storage};
+use super::{now_ts, ApiKeyQuotaLimits, ApiKeyQuotaOverviewStats, Storage};
 
 fn api_key_quota_limit_select_columns() -> &'static str {
-    "key_id, quota_limit_tokens"
+    "key_id, NULLIF(quota_limit_tokens, 0), NULLIF(quota_limit_usd, 0.0)"
 }
 
 fn api_key_quota_limit_value_by_key_sql() -> &'static str {
-    "SELECT quota_limit_tokens
+    "SELECT NULLIF(quota_limit_tokens, 0), NULLIF(quota_limit_usd, 0.0)
      FROM api_key_quota_limits
      WHERE key_id = ?1
      LIMIT 1"
@@ -24,7 +24,7 @@ fn api_key_quota_limit_list_sql() -> String {
     format!(
         "SELECT {columns}
          FROM api_key_quota_limits
-         WHERE quota_limit_tokens > 0",
+         WHERE quota_limit_tokens > 0 OR quota_limit_usd > 0",
         columns = api_key_quota_limit_select_columns(),
     )
 }
@@ -35,32 +35,69 @@ impl Storage {
         key_id: &str,
         quota_limit_tokens: Option<i64>,
     ) -> Result<()> {
-        let normalized = quota_limit_tokens.filter(|value| *value > 0);
-        let Some(limit) = normalized else {
+        let current_usd = self
+            .find_api_key_quota_limits(key_id)?
+            .and_then(|limits| limits.quota_limit_usd);
+        self.upsert_api_key_quota_limits(key_id, quota_limit_tokens, current_usd)
+    }
+
+    pub fn upsert_api_key_quota_limits(
+        &self,
+        key_id: &str,
+        quota_limit_tokens: Option<i64>,
+        quota_limit_usd: Option<f64>,
+    ) -> Result<()> {
+        let normalized_tokens = quota_limit_tokens.filter(|value| *value > 0);
+        let normalized_usd =
+            quota_limit_usd.filter(|value| value.is_finite() && *value > 0.0);
+        if normalized_tokens.is_none() && normalized_usd.is_none() {
             self.conn
                 .execute(delete_api_key_quota_limit_by_key_sql(), [key_id])?;
             return Ok(());
-        };
+        }
 
         let now = now_ts();
         self.conn.execute(
             "INSERT INTO api_key_quota_limits (
-                key_id, quota_limit_tokens, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?3)
+                key_id, quota_limit_tokens, quota_limit_usd, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(key_id) DO UPDATE SET
                 quota_limit_tokens = excluded.quota_limit_tokens,
+                quota_limit_usd = excluded.quota_limit_usd,
                 updated_at = excluded.updated_at",
-            (key_id, limit, now),
+            (key_id, normalized_tokens.unwrap_or(0), normalized_usd, now),
         )?;
         Ok(())
     }
 
     pub fn find_api_key_quota_limit(&self, key_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .find_api_key_quota_limits(key_id)?
+            .and_then(|limits| limits.quota_limit_tokens))
+    }
+
+    pub fn find_api_key_quota_limits(&self, key_id: &str) -> Result<Option<ApiKeyQuotaLimits>> {
         self.conn
             .query_row(api_key_quota_limit_value_by_key_sql(), [key_id], |row| {
-                row.get(0)
+                Ok(ApiKeyQuotaLimits {
+                    quota_limit_tokens: row.get(0)?,
+                    quota_limit_usd: row.get(1)?,
+                })
             })
             .optional()
+    }
+
+    pub fn api_key_total_estimated_cost_usd(&self, key_id: &str) -> Result<f64> {
+        let key_id = key_id.trim();
+        if key_id.is_empty() {
+            return Ok(0.0);
+        }
+        Ok(self
+            .summarize_request_token_stats_by_key_for_keys(&[key_id.to_string()])?
+            .into_iter()
+            .find(|item| item.key_id == key_id)
+            .map(|item| item.estimated_cost_usd.max(0.0))
+            .unwrap_or(0.0))
     }
 
     pub fn list_api_key_quota_limits(&self) -> Result<HashMap<String, i64>> {
@@ -68,7 +105,9 @@ impl Storage {
         let mut rows = stmt.query([])?;
         let mut out = HashMap::new();
         while let Some(row) = rows.next()? {
-            out.insert(row.get(0)?, row.get(1)?);
+            if let Some(limit) = row.get(1)? {
+                out.insert(row.get(0)?, limit);
+            }
         }
         Ok(out)
     }
@@ -118,6 +157,8 @@ impl Storage {
                 total_used_tokens: row.get(3)?,
                 total_remaining_tokens: row.get(4)?,
                 estimated_cost_usd: row.get(5)?,
+                total_limit_usd: row.get(6)?,
+                total_remaining_usd: row.get(7)?,
             })
         })
     }
@@ -127,6 +168,7 @@ impl Storage {
             "CREATE TABLE IF NOT EXISTS api_key_quota_limits (
                 key_id TEXT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,
                 quota_limit_tokens INTEGER NOT NULL,
+                quota_limit_usd REAL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )",
@@ -217,7 +259,7 @@ fn api_key_quota_overview_stats_sql() -> String {
         "{key_usage_cte}
          SELECT
             COUNT(k.id) AS key_count,
-            IFNULL(SUM(CASE WHEN q.quota_limit_tokens > 0 THEN 1 ELSE 0 END), 0) AS limited_key_count,
+            IFNULL(SUM(CASE WHEN q.quota_limit_tokens > 0 OR q.quota_limit_usd > 0 THEN 1 ELSE 0 END), 0) AS limited_key_count,
             IFNULL(SUM(CASE WHEN q.quota_limit_tokens > 0 THEN q.quota_limit_tokens ELSE 0 END), 0) AS total_limit_tokens,
             IFNULL(SUM(IFNULL(u.used_tokens, 0)), 0) AS total_used_tokens,
             IFNULL(
@@ -230,11 +272,22 @@ fn api_key_quota_overview_stats_sql() -> String {
                 ),
                 0
             ) AS total_remaining_tokens,
-            IFNULL(SUM(IFNULL(u.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd
+            IFNULL(SUM(IFNULL(u.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd,
+            IFNULL(SUM(CASE WHEN q.quota_limit_usd > 0 THEN q.quota_limit_usd ELSE 0.0 END), 0.0) AS total_limit_usd,
+            IFNULL(
+                SUM(
+                    CASE
+                        WHEN q.quota_limit_usd > 0 THEN
+                            MAX(q.quota_limit_usd - IFNULL(u.estimated_cost_usd, 0.0), 0.0)
+                        ELSE 0.0
+                    END
+                ),
+                0.0
+            ) AS total_remaining_usd
          FROM api_keys k
          LEFT JOIN api_key_quota_limits q
            ON q.key_id = k.id
-          AND q.quota_limit_tokens > 0
+          AND (q.quota_limit_tokens > 0 OR q.quota_limit_usd > 0)
          LEFT JOIN key_usage u ON u.key_id = k.id",
         key_usage_cte = api_key_usage_cte_sql(true, ApiKeyUsageScope::AllKeys),
     )
@@ -325,7 +378,7 @@ fn api_key_usage_where_sql(alias: &str, scope: ApiKeyUsageScope) -> String {
         ApiKeyUsageScope::AllKeys => key_filter,
         ApiKeyUsageScope::LimitedQuotaKeys => {
             format!(
-                "q_{alias}.quota_limit_tokens > 0 AND {alias}.key_id = q_{alias}.key_id AND {key_filter}"
+                "(q_{alias}.quota_limit_tokens > 0 OR q_{alias}.quota_limit_usd > 0) AND {alias}.key_id = q_{alias}.key_id AND {key_filter}"
             )
         }
     }
@@ -352,7 +405,7 @@ fn api_key_quota_limits_for_ids_chunk_sql(key_condition: &str) -> String {
     format!(
         "SELECT {columns}
          FROM api_key_quota_limits
-         WHERE quota_limit_tokens > 0
+         WHERE (quota_limit_tokens > 0 OR quota_limit_usd > 0)
            AND {key_condition}",
         columns = api_key_quota_limit_select_columns(),
     )

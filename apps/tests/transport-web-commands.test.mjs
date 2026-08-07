@@ -131,6 +131,8 @@ test("API key update Web 映射移除桌面 presence marker 并保留显式清�
       accountGroupFilter: null,
       hasQuotaLimitTokens: true,
       quotaLimitTokens: null,
+      hasQuotaLimitUsd: true,
+      quotaLimitUsd: null,
     }),
     {
       keyId: "key-1",
@@ -144,6 +146,7 @@ test("API key update Web 映射移除桌面 presence marker 并保留显式清�
       accountPlanFilter: "plus",
       accountGroupFilter: null,
       quotaLimitTokens: null,
+      quotaLimitUsd: null,
     },
   );
 });

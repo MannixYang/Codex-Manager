@@ -38,7 +38,9 @@ import {
   type QuotaLimitUnit,
   estimateQuotaLimitUsd,
   formatQuotaLimitUsd,
+  formatQuotaLimitUsdInput,
   formatQuotaLimitValue,
+  parseQuotaLimitUsd,
   parseQuotaLimitTokens,
   resolveQuotaLimitUnit,
   sanitizeQuotaLimitValue,
@@ -161,6 +163,7 @@ export function ApiKeyModal({
   const [accountGroupFilter, setAccountGroupFilter] = useState("");
   const [quotaLimitValue, setQuotaLimitValue] = useState("");
   const [quotaLimitUnit, setQuotaLimitUnit] = useState<QuotaLimitUnit>("k");
+  const [quotaLimitUsdValue, setQuotaLimitUsdValue] = useState("");
   const [upstreamBaseUrl, setUpstreamBaseUrl] = useState("");
   const [customKey, setCustomKey] = useState("");
   const [ownerUserId, setOwnerUserId] = useState("");
@@ -250,6 +253,10 @@ export function ApiKeyModal({
     [quotaLimitUnit, quotaLimitValue],
   );
   const quotaLimitUsdPreview = estimateQuotaLimitUsd(quotaLimitTokenPreview);
+  const quotaLimitUsdLimitPreview = useMemo(
+    () => parseQuotaLimitUsd(quotaLimitUsdValue),
+    [quotaLimitUsdValue],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -265,6 +272,7 @@ export function ApiKeyModal({
       setAccountGroupFilter("");
       setQuotaLimitValue("");
       setQuotaLimitUnit("k");
+      setQuotaLimitUsdValue("");
       setUpstreamBaseUrl("");
       setCustomKey("");
       setOwnerUserId(
@@ -287,6 +295,7 @@ export function ApiKeyModal({
     setQuotaLimitValue(
       formatQuotaLimitValue(apiKey.quotaLimitTokens, resolvedQuotaUnit),
     );
+    setQuotaLimitUsdValue(formatQuotaLimitUsdInput(apiKey.quotaLimitUsd));
     setGeneratedKey("");
     setCustomKey("");
     setUpstreamBaseUrl(apiKey.upstreamBaseUrl || "");
@@ -365,6 +374,7 @@ export function ApiKeyModal({
             ? accountGroupFilter.trim()
             : null,
         quotaLimitTokens: quotaLimitTokenPreview,
+        quotaLimitUsd: quotaLimitUsdLimitPreview,
         customKey: !apiKey?.id && customKey.trim() ? customKey.trim() : null,
       };
 
@@ -654,6 +664,7 @@ export function ApiKeyModal({
                 : t("未开启额度分发时可先不分配，开启后再补齐归属。")}
             </p>
           </div>
+
           ) : null}
 
           <div className="grid gap-2">
@@ -700,6 +711,26 @@ export function ApiKeyModal({
                   )} $${QUOTA_LIMIT_REFERENCE_PRICE_USD_PER_1K_TOKENS.toFixed(
                     2,
                   )} / 1K Token ${t("参考估算")})`}
+            </p>
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="quotaLimitUsd">{t("总金额限制（USD，可选）")}</Label>
+            <Input
+              id="quotaLimitUsd"
+              inputMode="decimal"
+              min={0}
+              placeholder={t("不填表示不限制")}
+              value={quotaLimitUsdValue}
+              disabled={!isServiceReady}
+              onChange={(e) =>
+                setQuotaLimitUsdValue(sanitizeQuotaLimitValue(e.target.value))
+              }
+            />
+            <p className="text-[11px] text-muted-foreground">
+              {quotaLimitUsdLimitPreview === null
+                ? t("按该密钥累计已统计的美元金额限制新请求；已在途请求会按完成后的真实用量继续统计。")
+                : `${t("达到")}${formatQuotaLimitUsd(quotaLimitUsdLimitPreview)} ${t("后，该密钥的新请求会被拒绝。")}`}
             </p>
           </div>
 

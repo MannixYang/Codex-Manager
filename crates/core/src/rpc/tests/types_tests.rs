@@ -4,8 +4,8 @@ use super::{
     DashboardTokenUsageResult, DashboardUsageSeriesPoint, DashboardUserUsageSummary,
     ProxyProfileEntry, ProxyProfileListResult, ProxyProfileUrlTestEntry, ProxyTestDefaults,
     ProxyTestFileSizePreset, ProxyTestPresetsResult, ProxyTestProviderFilePreset,
-    ProxyTestSpeedProviderPreset, ProxyTestUploadEndpointStatus, RequestLogFilterSummaryResult,
-    RequestLogListParams, RequestLogListResult, RequestLogSummary,
+    ProxyTestSpeedProviderPreset, ProxyTestUploadEndpointStatus, QuotaApiKeyUsageItem,
+    RequestLogFilterSummaryResult, RequestLogListParams, RequestLogListResult, RequestLogSummary,
 };
 
 /// 函数 `account_summary_serialization_matches_compact_contract`
@@ -395,6 +395,31 @@ fn api_key_usage_stat_summary_serialization_uses_camel_case() {
     ] {
         assert!(obj.contains_key(key), "missing key: {key}");
     }
+}
+
+#[test]
+fn api_key_cost_quota_serialization_uses_camel_case() {
+    let value = serde_json::to_value(QuotaApiKeyUsageItem {
+        quota_limit_usd: Some(10.0),
+        remaining_usd: Some(4.5),
+        estimated_cost_usd: 5.5,
+        ..QuotaApiKeyUsageItem::default()
+    })
+    .expect("serialize api key cost quota");
+    let obj = value.as_object().expect("api key cost quota object");
+    assert_eq!(
+        obj.get("quotaLimitUsd").and_then(|value| value.as_f64()),
+        Some(10.0)
+    );
+    assert_eq!(
+        obj.get("remainingUsd").and_then(|value| value.as_f64()),
+        Some(4.5)
+    );
+    assert_eq!(
+        obj.get("estimatedCostUsd")
+            .and_then(|value| value.as_f64()),
+        Some(5.5)
+    );
 }
 
 #[test]

@@ -2796,7 +2796,7 @@ fn storage_can_roundtrip_api_key_quota_limit_and_usage() {
         .expect("insert key");
 
     storage
-        .upsert_api_key_quota_limit("key-quota-1", Some(1000))
+        .upsert_api_key_quota_limits("key-quota-1", Some(1000), Some(2.5))
         .expect("upsert quota");
     assert_eq!(
         storage
@@ -2804,6 +2804,12 @@ fn storage_can_roundtrip_api_key_quota_limit_and_usage() {
             .expect("read quota"),
         Some(1000)
     );
+    let limits = storage
+        .find_api_key_quota_limits("key-quota-1")
+        .expect("read combined quota")
+        .expect("combined quota exists");
+    assert_eq!(limits.quota_limit_tokens, Some(1000));
+    assert_eq!(limits.quota_limit_usd, Some(2.5));
 
     storage
         .insert_request_token_stat(&RequestTokenStat {
@@ -2813,6 +2819,7 @@ fn storage_can_roundtrip_api_key_quota_limit_and_usage() {
             cached_input_tokens: Some(100),
             output_tokens: Some(300),
             total_tokens: None,
+            estimated_cost_usd: Some(1.25),
             created_at: now_ts(),
             ..RequestTokenStat::default()
         })
@@ -2826,6 +2833,18 @@ fn storage_can_roundtrip_api_key_quota_limit_and_usage() {
             ..RequestTokenStat::default()
         })
         .expect("insert total stat");
+
+    assert_eq!(
+        storage
+            .api_key_total_estimated_cost_usd("key-quota-1")
+            .expect("read cost usage"),
+        1.25
+    );
+    let overview = storage
+        .api_key_quota_overview_stats()
+        .expect("read quota overview");
+    assert_eq!(overview.total_limit_usd, 2.5);
+    assert_eq!(overview.total_remaining_usd, 1.25);
 
     assert_eq!(
         storage
@@ -2846,11 +2865,25 @@ fn storage_can_roundtrip_api_key_quota_limit_and_usage() {
 
     storage
         .upsert_api_key_quota_limit("key-quota-1", None)
-        .expect("clear quota");
+        .expect("clear token quota");
     assert_eq!(
         storage
             .find_api_key_quota_limit("key-quota-1")
-            .expect("read cleared quota"),
+            .expect("read cleared token quota"),
         None
     );
+    assert_eq!(
+        storage
+            .find_api_key_quota_limits("key-quota-1")
+            .expect("read remaining usd quota")
+            .map(|limits| limits.quota_limit_usd),
+        Some(Some(2.5))
+    );
+    storage
+        .upsert_api_key_quota_limits("key-quota-1", None, None)
+        .expect("clear combined quota");
+    assert!(storage
+        .find_api_key_quota_limits("key-quota-1")
+        .expect("read cleared combined quota")
+        .is_none());
 }

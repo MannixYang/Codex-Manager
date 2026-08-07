@@ -174,6 +174,10 @@ export function useApiKeys() {
                       "quotaLimitTokens" in variables.params
                         ? variables.params.quotaLimitTokens ?? null
                         : item.quotaLimitTokens,
+                    quotaLimitUsd:
+                      "quotaLimitUsd" in variables.params
+                        ? variables.params.quotaLimitUsd ?? null
+                        : item.quotaLimitUsd,
                   }
                 : item,
             )

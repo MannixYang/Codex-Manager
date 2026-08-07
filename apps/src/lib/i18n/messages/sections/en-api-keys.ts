@@ -23,6 +23,11 @@ export const EN_API_KEYS_MESSAGES: MessageCatalog = {
   "未开启额度分发时可先不分配，开启后再补齐归属。":
     "When quota distribution is not enabled, you may leave this unassigned and fill in ownership later.",
   "总额度限制 (Token，可选)": "Total quota limit (tokens, optional)",
+  "总金额限制（USD，可选）": "Total cost limit (USD, optional)",
+  "按该密钥累计已统计的美元金额限制新请求；已在途请求会按完成后的真实用量继续统计。":
+    "New requests are rejected when this key's accumulated USD usage reaches the limit; in-flight requests continue to count by final usage.",
+  达到: "After reaching",
+  "后，该密钥的新请求会被拒绝。": "this key's new requests will be rejected.",
   不填表示不限制: "Leave blank for no limit",
   K: "K",
   M: "M",

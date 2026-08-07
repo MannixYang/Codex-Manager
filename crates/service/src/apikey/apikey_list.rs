@@ -39,6 +39,7 @@ pub(crate) fn read_api_keys_for_ids_with_storage(
 fn map_api_key_list_summary(key: ApiKeyListSummary) -> ApiKeySummary {
     ApiKeySummary {
         quota_limit_tokens: key.quota_limit_tokens,
+        quota_limit_usd: key.quota_limit_usd,
         id: key.id,
         name: key.name,
         model_slug: key.model_slug,

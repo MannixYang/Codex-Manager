@@ -125,8 +125,10 @@ function normalizeApiKeyUsageItem(payload: unknown): QuotaApiKeyUsageItem {
     name: asString(source.name) || null,
     modelSlug: asString(source.modelSlug ?? source.model_slug) || null,
     quotaLimitTokens: toNullableNumber(source.quotaLimitTokens ?? source.quota_limit_tokens),
+    quotaLimitUsd: toNullableNumber(source.quotaLimitUsd ?? source.quota_limit_usd),
     usedTokens: Math.max(0, toNullableNumber(source.usedTokens ?? source.used_tokens) ?? 0),
     remainingTokens: toNullableNumber(source.remainingTokens ?? source.remaining_tokens),
+    remainingUsd: toNullableNumber(source.remainingUsd ?? source.remaining_usd),
     estimatedCostUsd: Math.max(
       0,
       toNullableNumber(source.estimatedCostUsd ?? source.estimated_cost_usd) ?? 0,
@@ -334,6 +336,10 @@ function normalizeOverview(payload: unknown): QuotaOverviewResult {
       ),
       totalRemainingTokens: toNullableNumber(
         apiKey.totalRemainingTokens ?? apiKey.total_remaining_tokens,
+      ),
+      totalLimitUsd: toNullableNumber(apiKey.totalLimitUsd ?? apiKey.total_limit_usd),
+      totalRemainingUsd: toNullableNumber(
+        apiKey.totalRemainingUsd ?? apiKey.total_remaining_usd,
       ),
       estimatedCostUsd: Math.max(
         0,

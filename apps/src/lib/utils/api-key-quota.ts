@@ -35,6 +35,17 @@ export function parseQuotaLimitTokens(
   return tokens > 0 ? tokens : null;
 }
 
+export function parseQuotaLimitUsd(value: string): number | null {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
+export function formatQuotaLimitUsdInput(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "";
+  return String(value);
+}
+
 export function resolveQuotaLimitUnit(tokens?: number | null): QuotaLimitUnit {
   const normalized =
     typeof tokens === "number" && Number.isFinite(tokens) ? tokens : 0;

@@ -89,17 +89,21 @@ pub(crate) fn read_quota_api_key_usage_with_storage(
                     .map(|item| item.total_tokens.max(0))
                     .unwrap_or(0);
                 let limit = key.quota_limit_tokens;
+                let cost_limit = key.quota_limit_usd;
+                let used_cost = usage_map
+                    .get(key.id.as_str())
+                    .map(|item| item.estimated_cost_usd.max(0.0))
+                    .unwrap_or(0.0);
                 QuotaApiKeyUsageItem {
                     key_id: key.id.clone(),
                     name: key.name,
                     model_slug: key.model_slug,
                     quota_limit_tokens: limit,
+                    quota_limit_usd: cost_limit,
                     used_tokens: used,
                     remaining_tokens: limit.map(|value| value.saturating_sub(used)),
-                    estimated_cost_usd: usage_map
-                        .get(key.id.as_str())
-                        .map(|item| item.estimated_cost_usd.max(0.0))
-                        .unwrap_or(0.0),
+                    remaining_usd: cost_limit.map(|value| (value - used_cost).max(0.0)),
+                    estimated_cost_usd: used_cost,
                     models: models_by_key.remove(key.id.as_str()).unwrap_or_default(),
                 }
             })

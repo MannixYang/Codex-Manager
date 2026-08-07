@@ -677,6 +677,9 @@ fn init_tracks_schema_migrations_and_is_idempotent() {
         .has_column("api_key_quota_limits", "quota_limit_tokens")
         .expect("check api_key_quota_limits.quota_limit_tokens"));
     assert!(storage
+        .has_column("api_key_quota_limits", "quota_limit_usd")
+        .expect("check api_key_quota_limits.quota_limit_usd"));
+    assert!(storage
         .has_column("aggregate_apis", "balance_query_enabled")
         .expect("check aggregate_apis.balance_query_enabled"));
     assert!(storage

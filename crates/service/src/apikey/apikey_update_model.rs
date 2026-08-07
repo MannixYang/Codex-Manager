@@ -17,6 +17,7 @@ use crate::storage_helpers::open_storage;
 ///
 /// # 返回
 /// 返回函数执行结果
+#[allow(dead_code)]
 pub(crate) fn update_api_key_model(
     key_id: &str,
     name: Option<String>,
@@ -36,6 +37,52 @@ pub(crate) fn update_api_key_model(
     update_account_group_filter: bool,
     has_quota_limit_tokens: bool,
     quota_limit_tokens: Option<i64>,
+) -> Result<(), String> {
+    update_api_key_model_with_quota(
+        key_id,
+        name,
+        has_name,
+        model_slug,
+        reasoning_effort,
+        service_tier,
+        protocol_type,
+        upstream_base_url,
+        static_headers_json,
+        rotation_strategy,
+        aggregate_api_id,
+        account_plan_filter,
+        account_group_filter,
+        update_model_config,
+        update_routing_config,
+        update_account_group_filter,
+        has_quota_limit_tokens,
+        quota_limit_tokens,
+        false,
+        None,
+    )
+}
+
+pub(crate) fn update_api_key_model_with_quota(
+    key_id: &str,
+    name: Option<String>,
+    has_name: bool,
+    model_slug: Option<String>,
+    reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+    protocol_type: Option<String>,
+    upstream_base_url: Option<String>,
+    static_headers_json: Option<String>,
+    rotation_strategy: Option<String>,
+    aggregate_api_id: Option<String>,
+    account_plan_filter: Option<String>,
+    account_group_filter: Option<String>,
+    update_model_config: bool,
+    update_routing_config: bool,
+    update_account_group_filter: bool,
+    has_quota_limit_tokens: bool,
+    quota_limit_tokens: Option<i64>,
+    has_quota_limit_usd: bool,
+    quota_limit_usd: Option<f64>,
 ) -> Result<(), String> {
     if key_id.is_empty() {
         return Err("key id required".to_string());
@@ -149,9 +196,23 @@ pub(crate) fn update_api_key_model(
             .update_api_key_account_group_filter(key_id, normalized_account_group_filter.as_deref())
             .map_err(|e| e.to_string())?;
     }
-    if has_quota_limit_tokens {
+    if has_quota_limit_tokens || has_quota_limit_usd {
+        let current_limits = storage
+            .find_api_key_quota_limits(key_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let next_tokens = if has_quota_limit_tokens {
+            quota_limit_tokens
+        } else {
+            current_limits.quota_limit_tokens
+        };
+        let next_usd = if has_quota_limit_usd {
+            quota_limit_usd
+        } else {
+            current_limits.quota_limit_usd
+        };
         storage
-            .upsert_api_key_quota_limit(key_id, quota_limit_tokens)
+            .upsert_api_key_quota_limits(key_id, next_tokens, next_usd)
             .map_err(|e| e.to_string())?;
     }
 

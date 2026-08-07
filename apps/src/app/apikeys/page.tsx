@@ -707,16 +707,28 @@ export default function ApiKeysPage() {
                     key.quotaLimitTokens > 0
                       ? key.quotaLimitTokens
                       : null;
+                  const quotaLimitUsd =
+                    typeof key.quotaLimitUsd === "number" &&
+                    Number.isFinite(key.quotaLimitUsd) &&
+                    key.quotaLimitUsd > 0
+                      ? key.quotaLimitUsd
+                      : null;
                   const quotaRemaining =
                     quotaLimitTokens === null
                       ? null
                       : Math.max(0, quotaLimitTokens - usedTokens);
-                  const isQuotaExhausted =
+                  const isTokenQuotaExhausted =
                     quotaLimitTokens !== null && usedTokens >= quotaLimitTokens;
-                  const quotaLimitUsd =
-                    quotaLimitTokens === null
+                  const isCostQuotaExhausted =
+                    quotaLimitUsd !== null && usedCostUsd >= quotaLimitUsd;
+                  const quotaRemainingUsd =
+                    quotaLimitUsd === null
                       ? null
-                      : estimateQuotaLimitUsd(quotaLimitTokens);
+                      : Math.max(0, quotaLimitUsd - usedCostUsd);
+                  const estimatedTokenLimitUsd =
+                    quotaLimitUsd === null && quotaLimitTokens !== null
+                      ? estimateQuotaLimitUsd(quotaLimitTokens)
+                      : null;
                   const keyOwner = ownerByKeyId.get(key.id);
 
                   return (
@@ -843,7 +855,7 @@ export default function ApiKeysPage() {
                             </div>
                             <div
                               className={
-                                isQuotaExhausted
+                                isTokenQuotaExhausted
                                   ? "font-semibold text-red-500"
                                   : "text-foreground"
                               }
@@ -857,19 +869,21 @@ export default function ApiKeysPage() {
                               ) : null}
                             </div>
                             <div className="text-[10px] font-normal text-muted-foreground">
-                              {quotaLimitTokens === null
+                              {quotaLimitTokens === null && quotaLimitUsd === null
                                 ? `${t("已花费")} ${formatQuotaLimitUsd(
                                     usedCostUsd,
                                   )} · ${t("不限额")}`
-                                : isQuotaExhausted
-                                  ? `${t("已达上限")} · ${formatQuotaLimitUsd(
-                                      usedCostUsd,
-                                    )} / ${formatQuotaLimitUsd(quotaLimitUsd)}`
-                                  : `${t("剩余")} ${formatCompactTokenAmount(
-                                      quotaRemaining,
-                                    )} · ${formatQuotaLimitUsd(
-                                      usedCostUsd,
-                                    )} / ${formatQuotaLimitUsd(quotaLimitUsd)}`}
+                                : isCostQuotaExhausted
+                                  ? `${t("已达上限")} · ${formatQuotaLimitUsd(usedCostUsd)}${quotaLimitUsd !== null ? ` / ${formatQuotaLimitUsd(quotaLimitUsd)}` : ""}`
+                                  : quotaLimitUsd !== null
+                                    ? `${t("剩余")} ${formatQuotaLimitUsd(quotaRemainingUsd)} · ${formatQuotaLimitUsd(usedCostUsd)} / ${formatQuotaLimitUsd(quotaLimitUsd)}`
+                                    : isTokenQuotaExhausted
+                                      ? `${t("已达上限")} · ${formatQuotaLimitUsd(usedCostUsd)} / ${formatQuotaLimitUsd(estimatedTokenLimitUsd)}`
+                                      : `${t("剩余")} ${formatCompactTokenAmount(
+                                          quotaRemaining,
+                                        )} · ${formatQuotaLimitUsd(
+                                          usedCostUsd,
+                                        )} / ${formatQuotaLimitUsd(estimatedTokenLimitUsd)}`}
                             </div>
                           </div>
                         </div>

@@ -116,3 +116,21 @@ test("API key quota payload keeps the existing three-state presence contract", (
   assert.equal(cleared.hasQuotaLimitTokens, true);
   assert.equal(cleared.quotaLimitTokens, null);
 });
+
+test("API key USD quota payload keeps the three-state presence contract", () => {
+  const omitted = payloadModule.buildApiKeyUpdateInvokePayload("key-1", {});
+  assert.equal("quotaLimitUsd" in omitted, false);
+  assert.equal("hasQuotaLimitUsd" in omitted, false);
+
+  const updated = payloadModule.buildApiKeyUpdateInvokePayload("key-1", {
+    quotaLimitUsd: 12.5,
+  });
+  assert.equal(updated.hasQuotaLimitUsd, true);
+  assert.equal(updated.quotaLimitUsd, 12.5);
+
+  const cleared = payloadModule.buildApiKeyUpdateInvokePayload("key-1", {
+    quotaLimitUsd: null,
+  });
+  assert.equal(cleared.hasQuotaLimitUsd, true);
+  assert.equal(cleared.quotaLimitUsd, null);
+});
