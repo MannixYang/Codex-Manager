@@ -37,7 +37,8 @@ use super::{
     APP_SETTING_GATEWAY_THREAD_AWARE_ACCOUNT_DISTRIBUTION_ENABLED_KEY,
     APP_SETTING_GATEWAY_UPSTREAM_PROXY_BYPASS_HOSTS_KEY,
     APP_SETTING_GATEWAY_UPSTREAM_PROXY_URL_KEY, APP_SETTING_GATEWAY_UPSTREAM_STREAM_TIMEOUT_MS_KEY,
-    APP_SETTING_GATEWAY_UPSTREAM_TOTAL_TIMEOUT_MS_KEY, APP_SETTING_GATEWAY_USER_AGENT_VERSION_KEY,
+    APP_SETTING_GATEWAY_UPSTREAM_TOTAL_TIMEOUT_MS_KEY, APP_SETTING_GATEWAY_USER_AGENT_KEY,
+    APP_SETTING_GATEWAY_USER_AGENT_VERSION_KEY,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -367,6 +368,20 @@ pub fn default_gateway_originator() -> &'static str {
     gateway::default_originator()
 }
 
+pub fn set_gateway_user_agent(user_agent: &str) -> Result<String, String> {
+    let applied = gateway::set_gateway_user_agent(Some(user_agent))?;
+    save_persisted_app_setting(APP_SETTING_GATEWAY_USER_AGENT_KEY, applied.as_deref())?;
+    Ok(applied.unwrap_or_default())
+}
+
+pub fn current_gateway_user_agent() -> String {
+    gateway::current_gateway_user_agent_override().unwrap_or_default()
+}
+
+pub fn default_gateway_user_agent() -> String {
+    gateway::current_codex_user_agent()
+}
+
 /// 函数 `set_gateway_user_agent_version`
 ///
 /// 作者: gaohongshun
@@ -426,28 +441,50 @@ pub fn default_gateway_user_agent_version() -> &'static str {
 /// # 返回
 /// 返回 npm registry 中 @openai/codex 的 latest 版本
 pub fn fetch_codex_latest_version() -> Result<CodexLatestVersionInfo, String> {
-    fetch_codex_latest_version_from_url(CODEX_NPM_LATEST_URL)
+    gateway::run_upstream_io(fetch_codex_latest_version_async())?
 }
 
-pub(crate) fn sync_gateway_user_agent_version_from_codex_latest() -> Result<String, String> {
-    sync_gateway_user_agent_version_from_codex_latest_url(CODEX_NPM_LATEST_URL)
+pub(crate) async fn fetch_codex_latest_version_async() -> Result<CodexLatestVersionInfo, String> {
+    fetch_codex_latest_version_from_url_async(CODEX_NPM_LATEST_URL).await
 }
 
+pub(crate) async fn sync_gateway_user_agent_version_from_codex_latest_async(
+) -> Result<String, String> {
+    sync_gateway_user_agent_version_from_codex_latest_url_async(CODEX_NPM_LATEST_URL).await
+}
+
+#[cfg(test)]
 fn sync_gateway_user_agent_version_from_codex_latest_url(
     registry_url: &str,
 ) -> Result<String, String> {
-    let latest = fetch_codex_latest_version_from_url(registry_url)?;
+    gateway::run_upstream_io(sync_gateway_user_agent_version_from_codex_latest_url_async(
+        registry_url,
+    ))?
+}
+
+async fn sync_gateway_user_agent_version_from_codex_latest_url_async(
+    registry_url: &str,
+) -> Result<String, String> {
+    let latest = fetch_codex_latest_version_from_url_async(registry_url).await?;
     set_gateway_user_agent_version(latest.version.as_str())
 }
 
+#[cfg(test)]
 fn fetch_codex_latest_version_from_url(
     registry_url: &str,
 ) -> Result<CodexLatestVersionInfo, String> {
-    let response = gateway::upstream_client()
+    gateway::run_upstream_io(fetch_codex_latest_version_from_url_async(registry_url))?
+}
+
+async fn fetch_codex_latest_version_from_url_async(
+    registry_url: &str,
+) -> Result<CodexLatestVersionInfo, String> {
+    let response = gateway::async_upstream_client_for_aggregate_url(registry_url)
         .get(registry_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(10))
         .send()
+        .await
         .map_err(|err| format!("请求 Codex latest 版本失败: {err}"))?;
     let status = response.status();
     if !status.is_success() {
@@ -457,6 +494,7 @@ fn fetch_codex_latest_version_from_url(
     }
     let payload = response
         .json::<CodexNpmLatestResponse>()
+        .await
         .map_err(|err| format!("解析 Codex latest 版本失败: {err}"))?;
     let version = payload.version.trim();
     if version.is_empty() {

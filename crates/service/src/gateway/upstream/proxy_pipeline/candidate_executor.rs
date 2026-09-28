@@ -1,8 +1,8 @@
+use crate::http::gateway_request::GatewayRequest as Request;
 use bytes::Bytes;
 use codexmanager_core::storage::{Account, Storage, Token, UsageSnapshotRecord};
 use std::collections::HashMap;
 use std::time::Instant;
-use tiny_http::Request;
 
 use super::super::attempt_flow::transport::UpstreamRequestContext;
 use super::super::executor::CandidateUpstreamDecision;
@@ -61,7 +61,9 @@ fn usage_snapshots_for_candidate_plans(
         return HashMap::new();
     }
 
-    match storage.latest_usage_snapshots_for_accounts(&account_ids) {
+    match crate::account::remote_storage::AccountStorage::new(&storage)
+        .latest_usage_snapshots_for_accounts(&account_ids)
+    {
         Ok(snapshots) => snapshots
             .into_iter()
             .map(|snapshot| (snapshot.account_id.clone(), snapshot))
@@ -159,6 +161,40 @@ fn should_force_strip_after_anthropic_challenge(
         && is_challenge_failover_error(attempt_trace.last_attempt_error.as_deref())
 }
 
+fn should_retry_same_account_after_failover(retry_count: u8) -> bool {
+    retry_count == 0
+}
+
+fn account_model_override_for_request(
+    storage: &Storage,
+    model_for_log: Option<&str>,
+) -> Option<String> {
+    model_for_log
+        .and_then(|model| {
+            crate::models_v2::enabled_model(storage, crate::models_v2::policy_catalog_slug(model))
+                .ok()
+                .flatten()
+        })
+        .and_then(|model| {
+            model
+                .routes
+                .into_iter()
+                .filter(|route| {
+                    route.enabled
+                        && route.source_kind == "account_pool"
+                        && route.source_id == "default"
+                })
+                .max_by_key(|route| route.priority)
+                .map(|route| route.upstream_model)
+        })
+        .filter(|configured_model| {
+            !crate::models_v2::should_preserve_luna_reserve_alias(
+                model_for_log,
+                Some(configured_model.as_str()),
+            )
+        })
+}
+
 fn should_failover_terminal_gateway_error(
     context: &GatewayUpstreamExecutionContext<'_>,
     account_id: &str,
@@ -218,7 +254,30 @@ fn respond_terminal_attempt(
 ///
 /// # 返回
 /// 返回函数执行结果
-pub(in super::super) fn execute_candidate_sequence(
+fn finalize_cancelled_candidate(
+    request: &Request,
+    context: &GatewayUpstreamExecutionContext<'_>,
+    account_id: Option<&str>,
+    upstream_url: Option<&str>,
+    started_at: Instant,
+    attempted_account_ids: &[String],
+) -> bool {
+    if !request.is_cancelled() {
+        return false;
+    }
+    context.log_final_result(
+        account_id,
+        upstream_url,
+        499,
+        super::super::super::request_log::RequestLogUsage::default(),
+        Some("downstream request cancelled"),
+        started_at.elapsed().as_millis(),
+        Some(attempted_account_ids),
+    );
+    true
+}
+
+pub(in super::super) async fn execute_candidate_sequence(
     request: Request,
     candidates: Vec<(Account, Token)>,
     params: CandidateExecutorParams<'_>,
@@ -253,26 +312,25 @@ pub(in super::super) fn execute_candidate_sequence(
     let mut last_attempt_url = None;
     let mut last_attempt_error = None;
     let mut force_strip_session_affinity_after_challenge = false;
-    let account_model_override = model_for_log
-        .and_then(|model| storage.get_enabled_model_v2(model).ok().flatten())
-        .and_then(|model| {
-            model
-                .routes
-                .into_iter()
-                .filter(|route| {
-                    route.enabled
-                        && route.source_kind == "account_pool"
-                        && route.source_id == "default"
-                })
-                .max_by_key(|route| route.priority)
-                .map(|route| route.upstream_model)
-        });
+    let account_model_override = account_model_override_for_request(storage, model_for_log);
     let usage_snapshots = usage_snapshots_for_candidate_plans(storage, &candidates);
     let ordered_account_ids = candidates
         .iter()
         .map(|(account, _)| account.id.clone())
         .collect::<Vec<_>>();
     for (idx, (account, mut token)) in candidates.into_iter().enumerate() {
+        if finalize_cancelled_candidate(
+            request
+                .as_ref()
+                .ok_or_else(|| "request already consumed".to_owned())?,
+            context,
+            attempted_account_ids.last().map(String::as_str),
+            last_attempt_url.as_deref(),
+            started_at,
+            &attempted_account_ids,
+        ) {
+            return Ok(CandidateExecutionResult::Handled);
+        }
         if deadline::is_expired(request_deadline) {
             let request = request
                 .take()
@@ -373,7 +431,8 @@ pub(in super::super) fn execute_candidate_sequence(
 
         let mut inflight_guard = Some(super::super::super::acquire_account_inflight(&account.id));
         let mut attempt_trace = CandidateAttemptTrace::default();
-        let decision = run_candidate_attempt(CandidateAttemptParams {
+        let mut same_account_retry_count = 0u8;
+        let mut decision = run_candidate_attempt(CandidateAttemptParams {
             storage,
             method,
             request_ctx,
@@ -392,7 +451,74 @@ pub(in super::super) fn execute_candidate_sequence(
             context,
             setup,
             trace: &mut attempt_trace,
-        });
+        })
+        .await;
+        if finalize_cancelled_candidate(
+            request
+                .as_ref()
+                .ok_or_else(|| "request already consumed".to_owned())?,
+            context,
+            Some(&account.id),
+            attempt_trace.last_attempt_url.as_deref(),
+            started_at,
+            &attempted_account_ids,
+        ) {
+            return Ok(CandidateExecutionResult::Handled);
+        }
+
+        // A transient upstream error gets one retry on the same account. If that
+        // retry also fails, the normal candidate failover path selects the next
+        // account instead of repeatedly hammering the current one.
+        if matches!(decision, CandidateUpstreamDecision::Failover)
+            && should_retry_same_account_after_failover(same_account_retry_count)
+        {
+            same_account_retry_count += 1;
+            log::warn!(
+                "event=gateway_same_account_retry trace_id={} account_id={} retry={} ",
+                trace_id,
+                account.id,
+                same_account_retry_count
+            );
+            attempt_trace = CandidateAttemptTrace::default();
+            let request_ref = request
+                .as_ref()
+                .ok_or_else(|| "request already consumed before same-account retry".to_string())?;
+            let retry_request_ctx =
+                UpstreamRequestContext::from_request(request_ref, context.protocol_type());
+            decision = run_candidate_attempt(CandidateAttemptParams {
+                storage,
+                method,
+                request_ctx: retry_request_ctx,
+                incoming_headers: &attempt_headers,
+                body: &body_for_attempt,
+                upstream_is_stream,
+                path,
+                request_deadline,
+                account: &account,
+                token: &mut token,
+                strip_session_affinity,
+                debug,
+                allow_openai_fallback: attempt_allow_openai_fallback,
+                disable_challenge_stateless_retry,
+                has_more_candidates: context.has_more_candidates(idx),
+                context,
+                setup,
+                trace: &mut attempt_trace,
+            })
+            .await;
+            if finalize_cancelled_candidate(
+                request
+                    .as_ref()
+                    .ok_or_else(|| "request already consumed".to_owned())?,
+                context,
+                Some(&account.id),
+                attempt_trace.last_attempt_url.as_deref(),
+                started_at,
+                &attempted_account_ids,
+            ) {
+                return Ok(CandidateExecutionResult::Handled);
+            }
+        }
 
         match decision {
             CandidateUpstreamDecision::Failover => {
@@ -483,7 +609,20 @@ pub(in super::super) fn execute_candidate_sequence(
                         context,
                         setup,
                         trace: &mut attempt_trace,
-                    });
+                    })
+                    .await;
+                    if finalize_cancelled_candidate(
+                        request
+                            .as_ref()
+                            .ok_or_else(|| "request already consumed".to_owned())?,
+                        context,
+                        Some(&account.id),
+                        attempt_trace.last_attempt_url.as_deref(),
+                        started_at,
+                        &attempted_account_ids,
+                    ) {
+                        return Ok(CandidateExecutionResult::Handled);
+                    }
 
                     match retry_decision {
                         CandidateUpstreamDecision::RespondUpstream(retry_resp) => {
@@ -520,12 +659,29 @@ pub(in super::super) fn execute_candidate_sequence(
                         }
                     }
                 }
-                match preflight_stream_response(
-                    resp,
-                    path,
-                    upstream_is_stream,
-                    context.has_more_candidates(idx),
+                let preflight = crate::http::gateway_request::with_response_cancellation(
+                    preflight_stream_response(
+                        resp,
+                        path,
+                        upstream_is_stream,
+                        context.has_more_candidates(idx),
+                    ),
+                )
+                .await;
+
+                if finalize_cancelled_candidate(
+                    request
+                        .as_ref()
+                        .ok_or_else(|| "request already consumed".to_owned())?,
+                    context,
+                    Some(&account.id),
+                    attempt_trace.last_attempt_url.as_deref(),
+                    started_at,
+                    &attempted_account_ids,
                 ) {
+                    return Ok(CandidateExecutionResult::Handled);
+                }
+                match preflight.map_err(|()| "downstream request cancelled".to_owned())? {
                     StreamPreflightOutcome::Ready(response) => {
                         resp = response;
                     }
@@ -557,6 +713,23 @@ pub(in super::super) fn execute_candidate_sequence(
                             attempt_model_for_log,
                             Some(attempted_account_ids.as_slice()),
                         );
+                    }
+                    StreamPreflightOutcome::StatusFailover {
+                        status_code,
+                        message,
+                    } => {
+                        super::super::super::mark_account_cooldown_for_status(
+                            &account.id,
+                            status_code,
+                        );
+                        super::super::super::record_route_quality(&account.id, status_code);
+                        attempt_trace.last_attempt_error = Some(message);
+                        record_failover_attempt(
+                            &mut attempt_trace,
+                            &mut last_attempt_url,
+                            &mut last_attempt_error,
+                        );
+                        continue;
                     }
                     StreamPreflightOutcome::RetryUsageNotice(message) => {
                         // Some Codex-compatible upstreams encode quota exhaustion as assistant
@@ -617,7 +790,9 @@ pub(in super::super) fn execute_candidate_sequence(
                     attempt_model_for_log,
                     Some(attempted_account_ids.as_slice()),
                     context.has_more_candidates(idx),
-                )? {
+                )
+                .await?
+                {
                     FinalizeUpstreamResponseOutcome::Handled => {
                         if let Err(err) = super::super::super::conversation_binding::record_conversation_binding_terminal_response(
                             storage,

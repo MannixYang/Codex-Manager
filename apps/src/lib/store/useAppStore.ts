@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { AppSettings, RuntimeCapabilities, ServiceStatus } from "../../types";
 import {
   DEFAULT_CODEX_ORIGINATOR,
+  DEFAULT_CODEX_USER_AGENT,
   DEFAULT_CODEX_USER_AGENT_VERSION,
 } from "../constants/codex";
 import {
@@ -95,18 +96,13 @@ export const useAppStore = create<AppState>((set) => ({
     freeAccountMaxModel: "auto",
     freeAccountMaxModelOptions: [
       "auto",
-      "gpt-5",
-      "gpt-5-codex",
-      "gpt-5-codex-mini",
-      "gpt-5.1",
-      "gpt-5.1-codex",
-      "gpt-5.1-codex-max",
-      "gpt-5.1-codex-mini",
-      "gpt-5.2",
-      "gpt-5.2-codex",
-      "gpt-5.3-codex",
-      "gpt-5.4-mini",
-      "gpt-5.4",
+      "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-5.6-luna",
+      "gpt-5.5",
     ],
     modelForwardRules: "",
     compactModelForwardRules: "",
@@ -120,6 +116,8 @@ export const useAppStore = create<AppState>((set) => ({
     },
     gatewayOriginator: DEFAULT_CODEX_ORIGINATOR,
     gatewayOriginatorDefault: DEFAULT_CODEX_ORIGINATOR,
+    gatewayUserAgent: "",
+    gatewayUserAgentDefault: DEFAULT_CODEX_USER_AGENT,
     gatewayUserAgentVersion: DEFAULT_CODEX_USER_AGENT_VERSION,
     gatewayUserAgentVersionDefault: DEFAULT_CODEX_USER_AGENT_VERSION,
     gatewayResidencyRequirement: "",

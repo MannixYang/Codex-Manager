@@ -94,6 +94,7 @@ fn reset_runtime_defaults() {
             "allowAllLowQuotaFallback": true
         },
         "gatewayOriginator": "codex_cli_rs",
+        "gatewayUserAgent": "",
         "gatewayUserAgentVersion": codexmanager_service::default_gateway_user_agent_version(),
         "gatewayResidencyRequirement": "",
         "appearancePreset": "classic",
@@ -360,6 +361,38 @@ fn app_settings_roundtrip_account_manager_mode_and_bootstrap() {
         assert_eq!(status["distributionEnabled"], true);
         assert_eq!(status["appUsersConfigured"], true);
         assert_eq!(status["appUserCount"], 1);
+    });
+}
+
+#[test]
+fn app_settings_roundtrip_gateway_user_agent_and_validates_header_value() {
+    with_temp_db(|_| {
+        let defaults = codexmanager_service::app_settings_get().expect("read default settings");
+        assert_eq!(defaults["gatewayUserAgent"], "");
+        assert!(defaults["gatewayUserAgentDefault"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("codex_cli_rs/")));
+
+        let updated = codexmanager_service::app_settings_set(Some(&json!({
+            "gatewayUserAgent": "Custom-Gateway/3.0"
+        })))
+        .expect("save gateway user agent");
+        assert_eq!(updated["gatewayUserAgent"], "Custom-Gateway/3.0");
+
+        let persisted = codexmanager_service::app_settings_get().expect("read persisted settings");
+        assert_eq!(persisted["gatewayUserAgent"], "Custom-Gateway/3.0");
+
+        let err = codexmanager_service::app_settings_set(Some(&json!({
+            "gatewayUserAgent": "bad\r\nvalue"
+        })))
+        .expect_err("unsafe gateway user agent should fail");
+        assert!(err.contains("control characters"));
+
+        let cleared = codexmanager_service::app_settings_set(Some(&json!({
+            "gatewayUserAgent": ""
+        })))
+        .expect("clear gateway user agent");
+        assert_eq!(cleared["gatewayUserAgent"], "");
     });
 }
 
@@ -1026,7 +1059,7 @@ fn app_settings_set_persists_snapshot_and_password_hash() {
             snapshot
                 .get("freeAccountMaxModel")
                 .and_then(|value| value.as_str()),
-            Some("gpt-5.3-codex")
+            Some("auto")
         );
         assert_eq!(
             snapshot
@@ -1111,7 +1144,7 @@ fn app_settings_set_persists_snapshot_and_password_hash() {
                     codexmanager_service::APP_SETTING_GATEWAY_FREE_ACCOUNT_MAX_MODEL_KEY
                 )
                 .expect("read free account max model"),
-            Some("gpt-5.3-codex".to_string())
+            Some("auto".to_string())
         );
         assert_eq!(
             storage
@@ -1476,7 +1509,7 @@ fn sync_runtime_settings_from_storage_applies_saved_runtime_values() {
             snapshot
                 .get("freeAccountMaxModel")
                 .and_then(|value| value.as_str()),
-            Some("gpt-5.1-codex")
+            Some("auto")
         );
         assert_eq!(
             snapshot
@@ -1692,7 +1725,7 @@ fn app_settings_get_loads_env_backed_dedicated_settings_when_storage_missing() {
             snapshot
                 .get("freeAccountMaxModel")
                 .and_then(|value| value.as_str()),
-            Some("gpt-5.2-codex")
+            Some("auto")
         );
         assert_eq!(
             snapshot
@@ -1816,7 +1849,7 @@ fn app_settings_get_loads_env_backed_dedicated_settings_when_storage_missing() {
                     codexmanager_service::APP_SETTING_GATEWAY_FREE_ACCOUNT_MAX_MODEL_KEY
                 )
                 .expect("read free account max model"),
-            Some("gpt-5.2-codex".to_string())
+            Some("auto".to_string())
         );
         assert_eq!(
             storage

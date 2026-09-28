@@ -1,6 +1,44 @@
 use super::*;
-use codexmanager_core::storage::{Account, Storage};
+use codexmanager_core::storage::{Account, AggregateApi, ApiKey, ManagedModelV2Upsert, Storage};
 use rusqlite::Connection;
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_profile_apply_preserves_in_progress_commit_and_mutation_lease() {
+    let profile_dir = temp_profile("cancelled-profile-commit");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let commit_path = profile_dir.join(CONFIG_FILE);
+    let written_path = commit_path.clone();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        let lease = profile_mutation_lease().await;
+        profile_commit(&lease, move || {
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_atomic(&written_path, "model_provider = \"cm\"\n")
+        })
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(PROFILE_MUTATION_LOCK.get().unwrap().try_lock().is_err());
+    // The independent runtime task remains schedulable while the file worker
+    // is blocked, and cancellation cannot let a second profile writer race it.
+    tokio::task::yield_now().await;
+    release.send(()).unwrap();
+    let _next = tokio::time::timeout(Duration::from_secs(2), profile_mutation_lease())
+        .await
+        .expect("commit releases its lease after the file is complete");
+    assert_eq!(
+        fs::read_to_string(commit_path).unwrap(),
+        "model_provider = \"cm\"\n"
+    );
+    fs::remove_dir_all(profile_dir).unwrap();
+}
 
 fn temp_profile(name: &str) -> PathBuf {
     let unique = SystemTime::now()
@@ -17,6 +55,40 @@ fn cleanup_profile(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }
 
+fn insert_custom_model_clone(storage: &Storage, source_slug: &str, slug: &str) {
+    let mut model = storage
+        .get_managed_model_v2(source_slug)
+        .expect("read source model")
+        .expect("seeded source model");
+    model.id.clear();
+    model.slug = slug.to_string();
+    model.display_name = format!("Custom {slug}");
+    model.origin = "custom".to_string();
+    model.builtin_revision = None;
+    model.permission_group_ids.clear();
+    for route in &mut model.routes {
+        route.id.clear();
+    }
+    storage
+        .upsert_managed_model_v2(&ManagedModelV2Upsert {
+            previous_slug: None,
+            model,
+        })
+        .expect("insert custom model clone");
+}
+
+fn provider_http_header<'a>(provider: &'a Table, name: &str) -> Option<&'a str> {
+    let headers = provider.get("http_headers")?;
+    if let Some(table) = headers.as_table() {
+        return table.get(name).and_then(Item::as_str);
+    }
+    headers
+        .as_value()
+        .and_then(Value::as_inline_table)
+        .and_then(|inline| inline.get(name))
+        .and_then(Value::as_str)
+}
+
 struct EnvGuard {
     key: &'static str,
     original: Option<std::ffi::OsString>,
@@ -26,6 +98,12 @@ impl EnvGuard {
     fn set(key: &'static str, value: &str) -> Self {
         let original = std::env::var_os(key);
         std::env::set_var(key, value);
+        Self { key, original }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let original = std::env::var_os(key);
+        std::env::remove_var(key);
         Self { key, original }
     }
 }
@@ -49,6 +127,25 @@ fn set_test_db(dir: &Path) -> EnvGuard {
     EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref())
 }
 
+#[test]
+fn managed_model_selection_changes_rename_remove_and_deduplicate() {
+    let mut slugs = vec![
+        "old-model".to_string(),
+        "keep-model".to_string(),
+        "NEW-MODEL".to_string(),
+    ];
+    let changed = apply_managed_model_selection_changes(
+        &mut slugs,
+        &[
+            ManagedModelSelectionChange::rename("old-model", "new-model"),
+            ManagedModelSelectionChange::remove("keep-model"),
+        ],
+    );
+
+    assert!(changed);
+    assert_eq!(slugs, vec!["new-model"]);
+}
+
 fn test_account(id: &str, status: &str) -> Account {
     Account {
         id: id.to_string(),
@@ -61,6 +158,37 @@ fn test_account(id: &str, status: &str) -> Account {
         status: status.to_string(),
         created_at: now_ts(),
         updated_at: now_ts(),
+    }
+}
+
+fn test_aggregate_api(id: &str, provider_type: &str, status: &str) -> AggregateApi {
+    let now = now_ts();
+    AggregateApi {
+        id: id.to_string(),
+        provider_type: provider_type.to_string(),
+        supplier_name: Some(format!("Supplier {id}")),
+        sort: 0,
+        url: "https://aggregate.example.test".to_string(),
+        auth_type: crate::aggregate_api::AGGREGATE_API_AUTH_APIKEY.to_string(),
+        auth_params_json: None,
+        action: None,
+        model_override: None,
+        user_agent: None,
+        status: status.to_string(),
+        created_at: now,
+        updated_at: now,
+        last_test_at: None,
+        last_test_status: None,
+        last_test_error: None,
+        balance_query_enabled: false,
+        balance_query_template: None,
+        balance_query_base_url: None,
+        balance_query_user_id: None,
+        balance_query_config_json: None,
+        last_balance_at: None,
+        last_balance_status: None,
+        last_balance_error: None,
+        last_balance_json: None,
     }
 }
 
@@ -119,7 +247,7 @@ fn sqlite_provider(dir: &Path, thread_id: &str) -> String {
 }
 
 #[test]
-fn direct_config_removes_only_managed_provider() {
+fn direct_config_uses_openai_and_keeps_secret_free_legacy_provider() {
     let input = r#"
 model_provider = "cm"
 model = "gpt-5.4"
@@ -128,6 +256,8 @@ model = "gpt-5.4"
 name = "CodexManager"
 base_url = "http://localhost:48760/v1"
 wire_api = "responses"
+experimental_bearer_token = "must-be-removed"
+custom_header = "must-also-be-removed"
 
 [model_providers.other]
 name = "Other"
@@ -138,8 +268,13 @@ base_url = "https://example.test/v1"
     let output = patch_config_for_direct(Some(input.to_string()), &managed_catalog, None)
         .expect("patch direct");
 
-    assert!(!output.contains("model_provider = \"cm\""));
-    assert!(!output.contains("[model_providers.cm]"));
+    assert!(output.contains("model_provider = \"openai\""));
+    assert!(output.contains("[model_providers.cm]"));
+    assert!(output.contains("wire_api = \"responses\""));
+    assert!(output.contains("requires_openai_auth = true"));
+    assert!(!output.contains("base_url = \"http://localhost:48760/v1\""));
+    assert!(!output.contains("experimental_bearer_token"));
+    assert!(!output.contains("custom_header"));
     assert!(output.contains("[model_providers.other]"));
     assert!(output.contains("model = \"gpt-5.4\""));
 }
@@ -159,6 +294,7 @@ name = "Other"
         "http://127.0.0.1:48770/v1",
         &managed_catalog,
         true,
+        "cm-managed-key",
     )
     .expect("patch gateway");
 
@@ -167,18 +303,813 @@ name = "Other"
     assert!(output.contains("name = \"CodexManager\""));
     assert!(output.contains("base_url = \"http://127.0.0.1:48770/v1\""));
     assert!(output.contains("wire_api = \"responses\""));
+    assert!(!output.contains("requires_openai_auth"));
     assert!(output.contains("supports_websockets = true"));
+    assert!(output.contains("experimental_bearer_token = \"cm-managed-key\""));
+    assert!(!output.contains("[model_providers.cm.auth]"));
     assert!(output.contains("model_catalog_json = \"/tmp/codexmanager/gateway-models.json\""));
     assert!(output.contains("[model_providers.other]"));
+    let doc = parse_config(&output).expect("parse gateway config");
+    let provider = doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|providers| providers.get(PROVIDER_ID))
+        .and_then(Item::as_table)
+        .expect("managed provider");
+    assert_eq!(
+        provider_http_header(
+            provider,
+            crate::gateway::X_OPENAI_ACTOR_AUTHORIZATION_HEADER
+        ),
+        Some(crate::gateway::CODEXMANAGER_IMAGE_EXTENSION_ACTOR_AUTHORIZATION)
+    );
+    assert_eq!(
+        provider
+            .get("experimental_bearer_token")
+            .and_then(Item::as_str),
+        Some("cm-managed-key")
+    );
 
     let without_websocket = patch_config_for_gateway(
         Some(output),
         "http://127.0.0.1:48770/v1",
         &managed_catalog,
         false,
+        "cm-managed-key",
     )
     .expect("disable gateway websocket");
     assert!(without_websocket.contains("supports_websockets = false"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reapplying_gateway_profile_refreshes_catalog_and_requests_runtime_reload() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("reapply-gateway-models");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    let managed_root = dir.join("managed");
+    let _managed_root_guard = EnvGuard::set(
+        "CODEXMANAGER_TEST_DB_DIR",
+        managed_root.to_string_lossy().as_ref(),
+    );
+    let storage = Storage::open(dir.join("codexmanager.db")).expect("open test storage");
+    storage.init().expect("init test storage");
+    let api_key = ApiKey {
+        id: "key-reapply-models".to_string(),
+        name: Some("Reapply models".to_string()),
+        model_slug: None,
+        reasoning_effort: None,
+        service_tier: None,
+        rotation_strategy: crate::apikey_profile::ROTATION_HYBRID.to_string(),
+        aggregate_api_id: None,
+        account_plan_filter: None,
+        aggregate_api_url: None,
+        client_type: crate::apikey_profile::CLIENT_CODEX.to_string(),
+        protocol_type: crate::apikey_profile::PROTOCOL_OPENAI_COMPAT.to_string(),
+        auth_scheme: crate::apikey_profile::AUTH_BEARER.to_string(),
+        upstream_base_url: None,
+        static_headers_json: None,
+        key_hash: "reapply-models-hash".to_string(),
+        status: "active".to_string(),
+        created_at: now_ts(),
+        last_used_at: None,
+    };
+    storage
+        .insert_api_key(&api_key)
+        .expect("insert platform key");
+    storage
+        .upsert_api_key_secret(&api_key.id, "cm-reapply-secret")
+        .expect("insert platform key secret");
+
+    let codex_home = dir.to_string_lossy().to_string();
+    let first = apply_gateway_async(
+        Some(&api_key.id),
+        Some(&codex_home),
+        Some("http://127.0.0.1:48760"),
+        Some(false),
+        false,
+    )
+    .await
+    .expect("apply gateway profile");
+    assert_eq!(
+        first.selected_api_key_id.as_deref(),
+        Some(api_key.id.as_str())
+    );
+    let applied_models = apply_models_async(Some(&codex_home), vec!["gpt-6-sol".to_string()], true)
+        .await
+        .expect("apply selected gateway model");
+    assert!(applied_models
+        .runtime_reload
+        .as_ref()
+        .is_some_and(|reload| !reload.requested));
+    assert_eq!(
+        load_state()
+            .expect("state after applying models")
+            .managed_model_slugs,
+        vec!["gpt-6-sol"]
+    );
+
+    let paths = managed_profile_paths(&dir).expect("managed profile paths");
+    let mut model = storage
+        .get_managed_model_v2("gpt-6-sol")
+        .expect("read managed model")
+        .expect("seeded managed model");
+    model.display_name = "GPT Reapplied".to_string();
+    storage
+        .upsert_managed_model_v2(&ManagedModelV2Upsert {
+            previous_slug: Some(model.slug.clone()),
+            model,
+        })
+        .expect("update managed model");
+    fs::write(&paths.gateway_model_catalog_path, "stale catalog")
+        .expect("replace catalog with stale content");
+
+    let reapplied = apply_gateway_async(
+        Some(&api_key.id),
+        Some(&codex_home),
+        first.gateway_base_url.as_deref(),
+        Some(first.supports_websockets),
+        true,
+    )
+    .await
+    .expect("reapply gateway profile");
+
+    let catalog: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&paths.gateway_model_catalog_path).expect("read refreshed catalog"),
+    )
+    .expect("parse refreshed catalog");
+    assert!(catalog["models"].as_array().is_some_and(|models| {
+        models
+            .iter()
+            .any(|model| model["slug"] == "gpt-6-sol" && model["display_name"] == "GPT Reapplied")
+    }));
+
+    let config =
+        parse_config(&fs::read_to_string(dir.join(CONFIG_FILE)).expect("read refreshed config"))
+            .expect("parse refreshed config");
+    assert_eq!(
+        config.get("model_catalog_json").and_then(Item::as_str),
+        Some(paths.gateway_model_catalog_path.to_string_lossy().as_ref())
+    );
+    assert!(reapplied
+        .runtime_reload
+        .as_ref()
+        .is_some_and(|reload| reload.requested));
+    assert!(load_state()
+        .expect("state after reapplying gateway")
+        .managed_model_slugs
+        .is_empty());
+    assert!(read_marker(&paths.marker_path)
+        .expect("marker after reapplying gateway")
+        .managed_model_slugs
+        .is_empty());
+
+    let stale_gateway_slug = "stale-custom-gateway";
+    insert_custom_model_clone(&storage, "gpt-5.6-sol", stale_gateway_slug);
+    apply_models_async(
+        Some(&codex_home),
+        vec![stale_gateway_slug.to_string()],
+        false,
+    )
+    .await
+    .expect("apply model before stale selection recovery");
+    storage
+        .delete_managed_model_v2(stale_gateway_slug)
+        .expect("delete selected model without updating profile state");
+    assert!(sync_active_gateway_profile_from_storage_async(&storage)
+        .await
+        .expect("reconcile stale gateway model selection"));
+    assert!(load_state()
+        .expect("state after stale gateway selection recovery")
+        .managed_model_slugs
+        .is_empty());
+    assert!(read_marker(&paths.marker_path)
+        .expect("marker after stale gateway selection recovery")
+        .managed_model_slugs
+        .is_empty());
+    let recovered_catalog: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&paths.gateway_model_catalog_path)
+            .expect("read fallback gateway catalog"),
+    )
+    .expect("parse fallback gateway catalog");
+    assert!(recovered_catalog["models"]
+        .as_array()
+        .is_some_and(|models| !models.is_empty()
+            && models
+                .iter()
+                .all(|model| model["slug"] != stale_gateway_slug)));
+    let recovered_config =
+        parse_config(&fs::read_to_string(dir.join(CONFIG_FILE)).expect("read recovered config"))
+            .expect("parse recovered config");
+    assert_eq!(
+        recovered_config
+            .get("model_catalog_json")
+            .and_then(Item::as_str),
+        Some(paths.gateway_model_catalog_path.to_string_lossy().as_ref())
+    );
+
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn service_startup_reconciles_stale_gateway_model_selection() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("startup-stale-gateway-model");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    let managed_root = dir.join("managed");
+    let _managed_root_guard = EnvGuard::set(
+        "CODEXMANAGER_TEST_DB_DIR",
+        managed_root.to_string_lossy().as_ref(),
+    );
+    let storage = Storage::open(dir.join("codexmanager.db")).expect("open test storage");
+    storage.init().expect("init test storage");
+    let api_key = ApiKey {
+        id: "key-startup-stale-model".to_string(),
+        name: Some("Startup stale model".to_string()),
+        model_slug: None,
+        reasoning_effort: None,
+        service_tier: None,
+        rotation_strategy: crate::apikey_profile::ROTATION_HYBRID.to_string(),
+        aggregate_api_id: None,
+        account_plan_filter: None,
+        aggregate_api_url: None,
+        client_type: crate::apikey_profile::CLIENT_CODEX.to_string(),
+        protocol_type: crate::apikey_profile::PROTOCOL_OPENAI_COMPAT.to_string(),
+        auth_scheme: crate::apikey_profile::AUTH_BEARER.to_string(),
+        upstream_base_url: None,
+        static_headers_json: None,
+        key_hash: "startup-stale-model-hash".to_string(),
+        status: "active".to_string(),
+        created_at: now_ts(),
+        last_used_at: None,
+    };
+    storage
+        .insert_api_key(&api_key)
+        .expect("insert platform key");
+    storage
+        .upsert_api_key_secret(&api_key.id, "cm-startup-stale-secret")
+        .expect("insert platform key secret");
+
+    let codex_home = dir.to_string_lossy().to_string();
+    apply_gateway(
+        Some(&api_key.id),
+        Some(&codex_home),
+        Some("http://127.0.0.1:48760"),
+        Some(false),
+        false,
+    )
+    .expect("apply gateway profile");
+    let stale_slug = "stale-startup-model";
+    insert_custom_model_clone(&storage, "gpt-6-sol", stale_slug);
+    apply_models(Some(&codex_home), vec![stale_slug.to_string()], false)
+        .expect("apply model before startup reconciliation");
+    storage
+        .delete_managed_model_v2(stale_slug)
+        .expect("delete selected model without updating profile state");
+    assert_eq!(
+        load_state()
+            .expect("state before startup reconciliation")
+            .managed_model_slugs,
+        vec![stale_slug]
+    );
+
+    crate::lifecycle::startup::reconcile_active_gateway_profile_after_startup_async().await;
+
+    let paths = managed_profile_paths(&dir).expect("managed profile paths");
+    assert!(load_state()
+        .expect("state after startup reconciliation")
+        .managed_model_slugs
+        .is_empty());
+    assert!(read_marker(&paths.marker_path)
+        .expect("marker after startup reconciliation")
+        .managed_model_slugs
+        .is_empty());
+    let catalog_content = fs::read_to_string(&paths.gateway_model_catalog_path)
+        .expect("read reconciled gateway catalog");
+    let catalog: serde_json::Value =
+        serde_json::from_str(&catalog_content).expect("parse reconciled gateway catalog");
+    assert!(catalog["models"].as_array().is_some_and(|models| {
+        !models.is_empty() && models.iter().all(|model| model["slug"] != stale_slug)
+    }));
+
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn applying_models_without_an_api_key_preserves_existing_profile_configuration() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("apply-models-without-api-key");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    let managed_root = dir.join("managed");
+    let _managed_root_guard = EnvGuard::set(
+        "CODEXMANAGER_TEST_DB_DIR",
+        managed_root.to_string_lossy().as_ref(),
+    );
+    let storage = Storage::open(dir.join("codexmanager.db")).expect("open test storage");
+    storage.init().expect("init test storage");
+    let mut selected_model = storage
+        .get_managed_model_v2("gpt-6-sol")
+        .expect("read selected model")
+        .expect("seeded selected model");
+    selected_model.enabled = false;
+    selected_model.supported_in_api = false;
+    selected_model.visibility = "hide".to_string();
+    selected_model
+        .capabilities
+        .as_object_mut()
+        .expect("selected model capabilities")
+        .insert(
+            "supports_text_generation".to_string(),
+            serde_json::json!(false),
+        );
+    storage
+        .upsert_managed_model_v2(&ManagedModelV2Upsert {
+            previous_slug: Some(selected_model.slug.clone()),
+            model: selected_model,
+        })
+        .expect("make selected model hidden and unavailable");
+    fs::create_dir_all(&dir).expect("create profile");
+    let auth_json = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"external-secret"}
+"#;
+    fs::write(dir.join(AUTH_FILE), auth_json).expect("write existing auth");
+    let config_toml = r#"model_provider = "external"
+base_url = "https://external.example.test/v1"
+custom_setting = true
+
+[model_providers.external]
+name = "External Provider"
+base_url = "https://external.example.test/v1"
+wire_api = "responses"
+experimental_bearer_token = "external-provider-secret"
+"#;
+    fs::write(dir.join(CONFIG_FILE), "model_provider = [invalid").expect("write malformed config");
+    assert!(list_candidates()
+        .expect("list candidates")
+        .api_keys
+        .is_empty());
+
+    let paths = managed_profile_paths(&dir).expect("managed profile paths");
+    fs::create_dir_all(
+        paths
+            .gateway_model_catalog_path
+            .parent()
+            .expect("catalog parent"),
+    )
+    .expect("create catalog parent");
+    fs::write(&paths.gateway_model_catalog_path, "stale catalog").expect("write stale catalog");
+    let error = apply_models_async(
+        Some(dir.to_string_lossy().as_ref()),
+        vec![" GPT-6-SOL ".to_string(), "gpt-6-sol".to_string()],
+        false,
+    )
+    .await
+    .expect_err("malformed config must reject model apply");
+    assert!(error.contains("parse config.toml failed"), "{error}");
+    assert_eq!(
+        fs::read_to_string(&paths.gateway_model_catalog_path).expect("read unchanged catalog"),
+        "stale catalog"
+    );
+
+    fs::write(dir.join(CONFIG_FILE), config_toml).expect("write existing config");
+
+    let status = apply_models_async(
+        Some(dir.to_string_lossy().as_ref()),
+        vec![" GPT-6-SOL ".to_string(), "gpt-6-sol".to_string()],
+        true,
+    )
+    .await
+    .expect("apply managed model catalog");
+
+    assert!(status.managed_catalog_active);
+    assert_eq!(status.selected_api_key_id, None);
+    assert!(status
+        .runtime_reload
+        .as_ref()
+        .is_some_and(|reload| !reload.requested));
+    assert_eq!(
+        fs::read_to_string(dir.join(AUTH_FILE)).expect("read preserved auth"),
+        auth_json
+    );
+
+    let written_config = fs::read_to_string(dir.join(CONFIG_FILE)).expect("read updated config");
+    let config = parse_config(&written_config).expect("parse updated config");
+    assert_eq!(
+        config.get("model_provider").and_then(Item::as_str),
+        Some("external")
+    );
+    assert_eq!(
+        config.get("base_url").and_then(Item::as_str),
+        Some("https://external.example.test/v1")
+    );
+    assert_eq!(
+        config.get("custom_setting").and_then(Item::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        config.get("model_catalog_json").and_then(Item::as_str),
+        Some(paths.gateway_model_catalog_path.to_string_lossy().as_ref())
+    );
+    let external_provider = config
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|providers| providers.get("external"))
+        .and_then(Item::as_table)
+        .expect("external provider");
+    assert_eq!(
+        external_provider.get("base_url").and_then(Item::as_str),
+        Some("https://external.example.test/v1")
+    );
+    assert_eq!(
+        external_provider
+            .get("experimental_bearer_token")
+            .and_then(Item::as_str),
+        Some("external-provider-secret")
+    );
+    assert!(config
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .is_some_and(|providers| !providers.contains_key(PROVIDER_ID)));
+
+    let catalog_content =
+        fs::read_to_string(&paths.gateway_model_catalog_path).expect("read managed catalog");
+    let catalog: serde_json::Value =
+        serde_json::from_str(&catalog_content).expect("parse managed catalog");
+    let models = catalog["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["slug"], "gpt-6-sol");
+    assert_eq!(models[0]["visibility"], "list");
+    assert_eq!(models[0]["supported_in_api"], true);
+    assert_eq!(
+        storage
+            .get_managed_model_v2("gpt-6-sol")
+            .expect("read persisted selected model")
+            .expect("persisted selected model")
+            .supported_in_api,
+        false,
+        "Codex picker compatibility must not change the stored gateway/API flag"
+    );
+    let state = load_state().expect("managed state");
+    assert_eq!(state.managed_model_slugs, vec!["gpt-6-sol"]);
+    let marker = read_marker(&paths.marker_path).expect("managed marker");
+    assert_eq!(marker.managed_model_slugs, vec!["gpt-6-sol"]);
+
+    let mut refreshed_model = storage
+        .get_managed_model_v2("gpt-6-sol")
+        .expect("read selected model for refresh")
+        .expect("selected model for refresh");
+    refreshed_model.display_name = "Selected model refreshed".to_string();
+    storage
+        .upsert_managed_model_v2(&ManagedModelV2Upsert {
+            previous_slug: Some(refreshed_model.slug.clone()),
+            model: refreshed_model,
+        })
+        .expect("refresh selected model");
+    let mut unselected_model = storage
+        .get_managed_model_v2("gpt-5.6-sol")
+        .expect("read unselected model")
+        .expect("seeded unselected model");
+    unselected_model.display_name = "Unselected model refreshed".to_string();
+    storage
+        .upsert_managed_model_v2(&ManagedModelV2Upsert {
+            previous_slug: Some(unselected_model.slug.clone()),
+            model: unselected_model,
+        })
+        .expect("refresh unselected model");
+    assert!(sync_active_gateway_profile_from_storage_async(&storage)
+        .await
+        .expect("sync selected managed models"));
+    let refreshed_catalog: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&paths.gateway_model_catalog_path).expect("read refreshed catalog"),
+    )
+    .expect("parse refreshed catalog");
+    let refreshed_models = refreshed_catalog["models"]
+        .as_array()
+        .expect("refreshed models array");
+    assert_eq!(refreshed_models.len(), 1);
+    assert_eq!(refreshed_models[0]["slug"], "gpt-6-sol");
+    assert_eq!(
+        refreshed_models[0]["display_name"],
+        "Selected model refreshed"
+    );
+    fs::remove_file(&paths.gateway_model_catalog_path).expect("remove managed catalog");
+    assert!(
+        !status_for_profile(&dir)
+            .expect("status without catalog")
+            .managed_catalog_active
+    );
+    fs::write(&paths.gateway_model_catalog_path, "{}").expect("write catalog without models");
+    assert!(
+        !status_for_profile(&dir)
+            .expect("status with invalid catalog")
+            .managed_catalog_active
+    );
+    fs::write(&paths.gateway_model_catalog_path, catalog_content).expect("restore managed catalog");
+    assert!(
+        status_for_profile(&dir)
+            .expect("status with valid catalog")
+            .managed_catalog_active
+    );
+    assert!(list_candidates()
+        .expect("list candidates")
+        .api_keys
+        .is_empty());
+
+    assert!(sync_active_gateway_profile_from_storage_with_changes_async(
+        &storage,
+        vec![ManagedModelSelectionChange::remove("gpt-6-sol")],
+    )
+    .await
+    .expect("remove the last applied model"));
+    assert!(load_state()
+        .expect("state after removing applied model")
+        .managed_model_slugs
+        .is_empty());
+    assert!(read_marker(&paths.marker_path)
+        .expect("marker after removing applied model")
+        .managed_model_slugs
+        .is_empty());
+    let restored_config =
+        parse_config(&fs::read_to_string(dir.join(CONFIG_FILE)).expect("read restored config"))
+            .expect("parse restored config");
+    assert!(restored_config.get("model_catalog_json").is_none());
+    assert!(
+        !status_for_profile(&dir)
+            .expect("status after removing applied model")
+            .managed_catalog_active
+    );
+
+    let stale_external_slug = "stale-custom-external";
+    insert_custom_model_clone(&storage, "gpt-6-sol", stale_external_slug);
+    apply_models_async(
+        Some(dir.to_string_lossy().as_ref()),
+        vec![stale_external_slug.to_string()],
+        false,
+    )
+    .await
+    .expect("reapply model before stale selection recovery");
+    storage
+        .delete_managed_model_v2(stale_external_slug)
+        .expect("delete selected model without updating profile state");
+    assert!(sync_active_gateway_profile_from_storage_async(&storage)
+        .await
+        .expect("reconcile stale external model selection"));
+    assert!(load_state()
+        .expect("state after stale external selection recovery")
+        .managed_model_slugs
+        .is_empty());
+    assert!(read_marker(&paths.marker_path)
+        .expect("marker after stale external selection recovery")
+        .managed_model_slugs
+        .is_empty());
+    let recovered_config =
+        parse_config(&fs::read_to_string(dir.join(CONFIG_FILE)).expect("read recovered config"))
+            .expect("parse recovered config");
+    assert!(recovered_config.get("model_catalog_json").is_none());
+    assert!(
+        !status_for_profile(&dir)
+            .expect("status after stale external selection recovery")
+            .managed_catalog_active
+    );
+
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn empty_or_unknown_model_selection_does_not_mutate_profile() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("reject-invalid-model-selection");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    let managed_root = dir.join("managed");
+    let _managed_root_guard = EnvGuard::set(
+        "CODEXMANAGER_TEST_DB_DIR",
+        managed_root.to_string_lossy().as_ref(),
+    );
+    fs::create_dir_all(&dir).expect("create profile");
+    let auth_json = "{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"keep-me\"}\n";
+    let config_toml = "model_provider = \"external\"\ncustom_setting = true\n";
+    fs::write(dir.join(AUTH_FILE), auth_json).expect("write auth");
+    fs::write(dir.join(CONFIG_FILE), config_toml).expect("write config");
+    let paths = managed_profile_paths(&dir).expect("managed profile paths");
+    fs::create_dir_all(
+        paths
+            .gateway_model_catalog_path
+            .parent()
+            .expect("catalog parent"),
+    )
+    .expect("create catalog parent");
+    fs::write(&paths.gateway_model_catalog_path, "existing catalog")
+        .expect("write existing catalog");
+
+    let empty_error = apply_models_async(Some(dir.to_string_lossy().as_ref()), Vec::new(), true)
+        .await
+        .expect_err("empty selection must fail");
+    assert!(empty_error.contains("no models selected"), "{empty_error}");
+    let unknown_error = apply_models_async(
+        Some(dir.to_string_lossy().as_ref()),
+        vec!["does-not-exist".to_string()],
+        true,
+    )
+    .await
+    .expect_err("unknown selection must fail");
+    assert!(
+        unknown_error.contains("unknown managed model slug(s): does-not-exist"),
+        "{unknown_error}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(dir.join(AUTH_FILE)).expect("read unchanged auth"),
+        auth_json
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(CONFIG_FILE)).expect("read unchanged config"),
+        config_toml
+    );
+    assert_eq!(
+        fs::read_to_string(&paths.gateway_model_catalog_path).expect("read unchanged catalog"),
+        "existing catalog"
+    );
+    assert!(!paths.marker_path.exists());
+    assert!(load_state().is_none());
+    assert!(!load_backups().contains_key(&profile_key(&dir)));
+
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn apply_models_commit_failures_restore_all_files_and_settings() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("apply-models-rollback");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    let managed_root = dir.join("managed");
+    let _managed_root_guard = EnvGuard::set(
+        "CODEXMANAGER_TEST_DB_DIR",
+        managed_root.to_string_lossy().as_ref(),
+    );
+    fs::create_dir_all(&dir).expect("create profile");
+
+    let config_toml = r#"model_provider = "external"
+model_catalog_json = "C:/previous-models.json"
+custom_setting = true
+"#;
+    fs::write(dir.join(CONFIG_FILE), config_toml).expect("write baseline config");
+    let paths = managed_profile_paths(&dir).expect("managed profile paths");
+    fs::create_dir_all(&paths.root).expect("create managed profile root");
+    let catalog_content = r#"{"models":[{"slug":"previous-model"}]}"#;
+    fs::write(&paths.gateway_model_catalog_path, catalog_content).expect("write baseline catalog");
+
+    let baseline_state = ManagedState {
+        profile_dir: profile_key(&dir),
+        mode: CodexProfileMode::Unmanaged,
+        account_id: None,
+        api_key_id: None,
+        aggregate_api_id: None,
+        gateway_base_url: None,
+        aggregate_api_base_url: None,
+        supports_websockets: None,
+        provider_id: "external".to_string(),
+        previous_model_catalog_json: Some("C:/previous-models.json".to_string()),
+        managed_model_slugs: vec!["previous-model".to_string()],
+        updated_at: 123,
+    };
+    write_managed_state(&dir, &baseline_state).expect("write baseline managed state");
+    let marker_content = fs::read_to_string(&paths.marker_path).expect("read baseline marker");
+    fs::write(&paths.legacy_marker_path, &marker_content).expect("write baseline legacy marker");
+
+    let baseline_backups = HashMap::from([(
+        "C:/previous/.codex".to_string(),
+        BackupEntry {
+            profile_dir: "C:/previous/.codex".to_string(),
+            auth_json: None,
+            config_toml: Some("model_provider = \"previous\"\n".to_string()),
+            created_at: 10,
+            updated_at: 20,
+        },
+    )]);
+    save_backups(&baseline_backups).expect("write baseline backups");
+    crate::app_settings::save_persisted_app_setting(
+        APP_SETTING_CODEX_HOME_KEY,
+        Some("C:/previous/.codex"),
+    )
+    .expect("write baseline codex home");
+
+    let baseline_state_setting =
+        crate::app_settings::get_persisted_app_setting(APP_SETTING_STATE_KEY);
+    let baseline_backups_setting =
+        crate::app_settings::get_persisted_app_setting(APP_SETTING_BACKUPS_KEY);
+    let baseline_codex_home_setting =
+        crate::app_settings::get_persisted_app_setting(APP_SETTING_CODEX_HOME_KEY);
+
+    for stage in [
+        "after_backup",
+        "after_catalog",
+        "after_config",
+        "after_marker",
+        "after_state",
+        "after_codex_home",
+    ] {
+        let failure_guard = EnvGuard::set("CODEXMANAGER_TEST_APPLY_MODELS_FAIL_AFTER", stage);
+        let error = apply_models_async(
+            Some(dir.to_string_lossy().as_ref()),
+            vec!["gpt-6-sol".to_string()],
+            false,
+        )
+        .await
+        .expect_err("injected commit failure must reject model apply");
+        drop(failure_guard);
+        assert!(error.contains(stage), "{error}");
+
+        assert_eq!(
+            fs::read_to_string(dir.join(CONFIG_FILE)).expect("read restored config"),
+            config_toml,
+            "config changed after failure at {stage}"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.gateway_model_catalog_path).expect("read restored catalog"),
+            catalog_content,
+            "catalog changed after failure at {stage}"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.marker_path).expect("read restored marker"),
+            marker_content,
+            "marker changed after failure at {stage}"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.legacy_marker_path).expect("read restored legacy marker"),
+            marker_content,
+            "legacy marker changed after failure at {stage}"
+        );
+        assert_eq!(
+            crate::app_settings::get_persisted_app_setting(APP_SETTING_STATE_KEY),
+            baseline_state_setting,
+            "state setting changed after failure at {stage}"
+        );
+        assert_eq!(
+            crate::app_settings::get_persisted_app_setting(APP_SETTING_BACKUPS_KEY),
+            baseline_backups_setting,
+            "backup setting changed after failure at {stage}"
+        );
+        assert_eq!(
+            crate::app_settings::get_persisted_app_setting(APP_SETTING_CODEX_HOME_KEY),
+            baseline_codex_home_setting,
+            "Codex home setting changed after failure at {stage}"
+        );
+        assert!(!load_backups().contains_key(&profile_key(&dir)));
+    }
+
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_apply_models_failure_removes_new_managed_state() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("apply-models-first-write-rollback");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    let managed_root = dir.join("managed");
+    let _managed_root_guard = EnvGuard::set(
+        "CODEXMANAGER_TEST_DB_DIR",
+        managed_root.to_string_lossy().as_ref(),
+    );
+    fs::create_dir_all(&dir).expect("create profile");
+    let config_toml = "model_provider = \"external\"\n";
+    fs::write(dir.join(CONFIG_FILE), config_toml).expect("write baseline config");
+    let paths = managed_profile_paths(&dir).expect("managed profile paths");
+    assert!(!paths.root.exists());
+
+    let failure_guard = EnvGuard::set("CODEXMANAGER_TEST_APPLY_MODELS_FAIL_AFTER", "after_state");
+    let error = apply_models_async(
+        Some(dir.to_string_lossy().as_ref()),
+        vec!["gpt-6-sol".to_string()],
+        false,
+    )
+    .await
+    .expect_err("injected first apply failure must reject model apply");
+    drop(failure_guard);
+    assert!(error.contains("after_state"), "{error}");
+
+    assert_eq!(
+        fs::read_to_string(dir.join(CONFIG_FILE)).expect("read restored config"),
+        config_toml
+    );
+    assert!(!paths.gateway_model_catalog_path.exists());
+    assert!(!paths.marker_path.exists());
+    assert!(!paths.legacy_marker_path.exists());
+    assert!(!paths.root.exists());
+    assert!(load_state().is_none());
+    assert!(!load_backups().contains_key(&profile_key(&dir)));
+    assert!(crate::app_settings::get_persisted_app_setting(APP_SETTING_CODEX_HOME_KEY).is_none());
+
+    cleanup_profile(&dir);
 }
 
 #[test]
@@ -190,9 +1121,11 @@ model_provider = "cm"
 name = "Custom Gateway"
 base_url = "https://stale.example.test/v1"
 wire_api = "chat"
+requires_openai_auth = false
 supports_websockets = false
 experimental_bearer_token = "custom-key"
 custom_header = "custom-value"
+http_headers = { "x-existing-header" = "keep", "x-openai-actor-authorization" = "stale" }
 "#;
 
     let managed_catalog = PathBuf::from("/tmp/codexmanager/gateway-models.json");
@@ -201,6 +1134,7 @@ custom_header = "custom-value"
         "http://127.0.0.1:48770/v1",
         &managed_catalog,
         true,
+        "cm-managed-key",
     )
     .expect("patch gateway");
     let doc = parse_config(&output).expect("parse patched gateway config");
@@ -219,7 +1153,7 @@ custom_header = "custom-value"
         provider
             .get("experimental_bearer_token")
             .and_then(Item::as_str),
-        Some("custom-key")
+        Some("cm-managed-key")
     );
     assert_eq!(
         provider.get("custom_header").and_then(Item::as_str),
@@ -233,9 +1167,22 @@ custom_header = "custom-value"
         provider.get("wire_api").and_then(Item::as_str),
         Some("responses")
     );
+    assert!(provider.get("requires_openai_auth").is_none());
+    assert!(provider.get("auth").is_none());
     assert_eq!(
         provider.get("supports_websockets").and_then(Item::as_bool),
         Some(true)
+    );
+    assert_eq!(
+        provider_http_header(provider, "x-existing-header"),
+        Some("keep")
+    );
+    assert_eq!(
+        provider_http_header(
+            provider,
+            crate::gateway::X_OPENAI_ACTOR_AUTHORIZATION_HEADER
+        ),
+        Some(crate::gateway::CODEXMANAGER_IMAGE_EXTENSION_ACTOR_AUTHORIZATION)
     );
 }
 
@@ -275,6 +1222,7 @@ fn invalid_toml_is_rejected() {
         "http://x/v1",
         Path::new("/tmp/gateway-models.json"),
         false,
+        "cm-managed-key",
     )
     .is_err());
 }
@@ -299,6 +1247,12 @@ fn rotation_strategy_selects_catalog_ownership() {
         ),
         crate::codex_model_catalog::GatewayCatalogPolicy::Managed
     );
+    assert_eq!(
+        crate::codex_model_catalog::gateway_catalog_policy_for_rotation_strategy(
+            crate::apikey_profile::ROTATION_HYBRID_AGGREGATE_FIRST
+        ),
+        crate::codex_model_catalog::GatewayCatalogPolicy::Managed
+    );
 }
 
 #[test]
@@ -307,6 +1261,10 @@ fn api_key_candidates_expose_route_and_catalog_ownership() {
         (crate::apikey_profile::ROTATION_ACCOUNT, "official"),
         (crate::apikey_profile::ROTATION_AGGREGATE_API, "managed"),
         (crate::apikey_profile::ROTATION_HYBRID, "managed"),
+        (
+            crate::apikey_profile::ROTATION_HYBRID_AGGREGATE_FIRST,
+            "managed",
+        ),
     ] {
         let candidate = api_key_candidate(ApiKeyCodexProfileCandidate {
             id: format!("key-{rotation_strategy}"),
@@ -382,6 +1340,8 @@ fn list_candidates_uses_active_account_projection_and_usable_tokens() {
     active.group_name = Some("candidate-group".to_string());
     let mut disabled = test_account("acc-disabled-candidate", "disabled");
     disabled.label = "Disabled Candidate".to_string();
+    let mut force_enabled = test_account("acc-force-candidate", "force_enabled");
+    force_enabled.label = "Force Candidate".to_string();
     storage
         .insert_account(&active)
         .expect("insert active account");
@@ -389,11 +1349,17 @@ fn list_candidates_uses_active_account_projection_and_usable_tokens() {
         .insert_account(&disabled)
         .expect("insert disabled account");
     storage
+        .insert_account(&force_enabled)
+        .expect("insert force-enabled account");
+    storage
         .insert_token(&test_token("acc-active-candidate", "access", "refresh"))
         .expect("insert active token");
     storage
         .insert_token(&test_token("acc-disabled-candidate", "access", "refresh"))
         .expect("insert disabled token");
+    storage
+        .insert_token(&test_token("acc-force-candidate", "access", "refresh"))
+        .expect("insert force-enabled token");
     storage
         .insert_account(&test_account("acc-missing-refresh", "active"))
         .expect("insert missing refresh account");
@@ -404,7 +1370,7 @@ fn list_candidates_uses_active_account_projection_and_usable_tokens() {
 
     let result = list_candidates().expect("list candidates");
 
-    assert_eq!(result.accounts.len(), 1);
+    assert_eq!(result.accounts.len(), 2);
     let account = &result.accounts[0];
     assert_eq!(account.id, "acc-active-candidate");
     assert_eq!(account.label, "Active Candidate");
@@ -420,6 +1386,168 @@ fn list_candidates_uses_active_account_projection_and_usable_tokens() {
     );
     assert_eq!(account.issuer, "issuer-acc-active-candidate");
     assert_eq!(account.last_refresh, 123);
+    let force_account = &result.accounts[1];
+    assert_eq!(force_account.id, "acc-force-candidate");
+    assert_eq!(force_account.status, "force_enabled");
+    cleanup_profile(&dir);
+}
+
+#[test]
+fn list_candidates_only_exposes_directly_compatible_aggregate_apis() {
+    let _lock = crate::test_env_guard();
+    let dir = temp_profile("codex-profile-aggregate-candidates");
+    let _db_guard = set_test_db(&dir);
+    let storage = Storage::open(dir.join("codexmanager.db")).expect("open storage");
+    storage.init().expect("init storage");
+
+    let mut direct = test_aggregate_api("agg-direct", "codex", "active");
+    direct.sort = -10;
+    direct.user_agent = Some("Aggregate-Direct/1.0".to_string());
+    storage
+        .insert_aggregate_api(&direct)
+        .expect("insert direct aggregate api");
+
+    let disabled = test_aggregate_api("agg-disabled", "compatible", "disabled");
+    storage
+        .insert_aggregate_api(&disabled)
+        .expect("insert disabled aggregate api");
+
+    let unsupported_provider = test_aggregate_api("agg-claude", "claude", "active");
+    storage
+        .insert_aggregate_api(&unsupported_provider)
+        .expect("insert unsupported aggregate api");
+
+    let mut query_auth = test_aggregate_api("agg-query", "codex", "active");
+    query_auth.auth_params_json =
+        Some(serde_json::json!({"location":"query","name":"key"}).to_string());
+    storage
+        .insert_aggregate_api(&query_auth)
+        .expect("insert query-auth aggregate api");
+    drop(storage);
+
+    let result = list_candidates().expect("list candidates");
+
+    assert_eq!(result.aggregate_apis.len(), 1);
+    let candidate = &result.aggregate_apis[0];
+    assert_eq!(candidate.id, direct.id);
+    assert_eq!(candidate.label, "Supplier agg-direct");
+    assert_eq!(candidate.base_url, "https://aggregate.example.test/v1");
+    assert_eq!(candidate.sort, -10);
+    assert_eq!(
+        candidate.user_agent.as_deref(),
+        Some("Aggregate-Direct/1.0")
+    );
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_aggregate_profile_writes_upstream_provider_and_tracks_selection() {
+    let _lock = crate::test_env_guard();
+    let dir = temp_profile("codex-profile-direct-aggregate");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    fs::create_dir_all(&dir).expect("create profile dir");
+    fs::write(
+        dir.join(CONFIG_FILE),
+        "model_provider = \"external\"\ncustom_setting = true\n",
+    )
+    .expect("write existing config");
+
+    let storage = Storage::open(dir.join("codexmanager.db")).expect("open storage");
+    storage.init().expect("init storage");
+    let mut aggregate = test_aggregate_api("agg-profile", "compatible", "active");
+    aggregate.supplier_name = Some("Profile Aggregate".to_string());
+    aggregate.url = "https://aggregate.example.test/openai".to_string();
+    aggregate.action = Some("/v1/responses".to_string());
+    aggregate.user_agent = Some("Profile-Aggregate/2.0".to_string());
+    storage
+        .insert_aggregate_api(&aggregate)
+        .expect("insert aggregate api");
+    storage
+        .upsert_aggregate_api_secret(&aggregate.id, "aggregate-secret")
+        .expect("insert aggregate api secret");
+    drop(storage);
+
+    let status = apply_direct_aggregate_async(
+        Some(&aggregate.id),
+        Some(dir.to_string_lossy().as_ref()),
+        false,
+    )
+    .await
+    .expect("apply direct aggregate profile");
+
+    assert!(matches!(status.mode, CodexProfileMode::DirectAggregate));
+    assert_eq!(
+        status.selected_aggregate_api_id.as_deref(),
+        Some(aggregate.id.as_str())
+    );
+    assert_eq!(
+        status.aggregate_api_base_url.as_deref(),
+        Some("https://aggregate.example.test/openai/v1")
+    );
+    assert_eq!(status.provider_id, DIRECT_AGGREGATE_PROVIDER_ID);
+    assert!(!status.supports_websockets);
+    assert!(
+        status.history_repair.is_none(),
+        "direct aggregate switching must not synchronously rewrite full history"
+    );
+
+    let auth: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.join(AUTH_FILE)).expect("read direct aggregate auth"),
+    )
+    .expect("parse direct aggregate auth");
+    assert_eq!(auth["auth_mode"], "apikey");
+    assert_eq!(auth["OPENAI_API_KEY"], "aggregate-secret");
+
+    let config = parse_config(
+        &fs::read_to_string(dir.join(CONFIG_FILE)).expect("read direct aggregate config"),
+    )
+    .expect("parse direct aggregate config");
+    assert_eq!(
+        config.get("model_provider").and_then(Item::as_str),
+        Some(DIRECT_AGGREGATE_PROVIDER_ID)
+    );
+    assert_eq!(
+        config.get("custom_setting").and_then(Item::as_bool),
+        Some(true)
+    );
+    let provider = config
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|providers| providers.get(DIRECT_AGGREGATE_PROVIDER_ID))
+        .and_then(Item::as_table)
+        .expect("direct aggregate provider");
+    assert_eq!(
+        provider.get("base_url").and_then(Item::as_str),
+        Some("https://aggregate.example.test/openai/v1")
+    );
+    assert_eq!(
+        provider.get("wire_api").and_then(Item::as_str),
+        Some("responses")
+    );
+    assert_eq!(
+        provider
+            .get("experimental_bearer_token")
+            .and_then(Item::as_str),
+        Some("aggregate-secret")
+    );
+    assert_eq!(
+        provider_http_header(provider, "User-Agent"),
+        Some("Profile-Aggregate/2.0")
+    );
+
+    let marker = read_marker(
+        &managed_profile_paths(&dir)
+            .expect("managed profile paths")
+            .marker_path,
+    )
+    .expect("read managed marker");
+    assert!(matches!(marker.mode, CodexProfileMode::DirectAggregate));
+    assert_eq!(
+        marker.aggregate_api_id.as_deref(),
+        Some(aggregate.id.as_str())
+    );
     cleanup_profile(&dir);
 }
 
@@ -433,6 +1561,53 @@ fn restore_optional_file_removes_files_that_were_missing() {
     restore_optional_file(&path, None).expect("restore missing");
 
     assert!(!path.exists());
+    cleanup_profile(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_waits_for_the_profile_mutation_lease() {
+    let _env_lock = crate::test_env_guard();
+    let dir = temp_profile("restore-profile-lock");
+    let _db_guard = set_test_db(&dir);
+    let _backend_guard = EnvGuard::remove("CODEXMANAGER_STORAGE_BACKEND");
+    let _database_url_guard = EnvGuard::remove("CODEXMANAGER_DATABASE_URL");
+    fs::create_dir_all(&dir).expect("create profile");
+    fs::write(dir.join(CONFIG_FILE), "model_provider = \"current\"\n")
+        .expect("write current config");
+    let key = profile_key(&dir);
+    let now = now_ts();
+    save_backups(&HashMap::from([(
+        key.clone(),
+        BackupEntry {
+            profile_dir: key,
+            auth_json: None,
+            config_toml: Some("model_provider = \"restored\"\n".to_string()),
+            created_at: now,
+            updated_at: now,
+        },
+    )]))
+    .expect("save profile backup");
+
+    let lease = profile_mutation_lease().await;
+    let codex_home = dir.to_string_lossy().to_string();
+    let restore_task = tokio::spawn(async move { restore_async(Some(codex_home.as_str())).await });
+    tokio::task::yield_now().await;
+    assert!(!restore_task.is_finished());
+    assert_eq!(
+        fs::read_to_string(dir.join(CONFIG_FILE)).expect("read current config"),
+        "model_provider = \"current\"\n"
+    );
+
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(2), restore_task)
+        .await
+        .expect("restore acquires released profile lock")
+        .expect("restore task")
+        .expect("restore profile");
+    assert_eq!(
+        fs::read_to_string(dir.join(CONFIG_FILE)).expect("read restored config"),
+        "model_provider = \"restored\"\n"
+    );
     cleanup_profile(&dir);
 }
 
@@ -652,8 +1827,12 @@ experimental_bearer_token = "cm-key"
         mode: CodexProfileMode::DirectAccount,
         account_id: Some("acc-1".to_string()),
         api_key_id: None,
+        aggregate_api_id: None,
         gateway_base_url: None,
+        aggregate_api_base_url: None,
+        supports_websockets: None,
         provider_id: PROVIDER_ID.to_string(),
+        managed_model_slugs: Vec::new(),
         updated_at: now_ts(),
     };
 
@@ -720,9 +1899,13 @@ fn write_profile_files_uses_internal_marker() {
         mode: CodexProfileMode::Gateway,
         account_id: None,
         api_key_id: Some("key-1".to_string()),
+        aggregate_api_id: None,
         gateway_base_url: Some("http://localhost:48760/v1".to_string()),
+        aggregate_api_base_url: None,
+        supports_websockets: Some(false),
         provider_id: PROVIDER_ID.to_string(),
         previous_model_catalog_json: None,
+        managed_model_slugs: Vec::new(),
         updated_at: now_ts(),
     };
 
@@ -741,6 +1924,33 @@ fn write_profile_files_uses_internal_marker() {
 }
 
 #[test]
+fn legacy_profile_state_defaults_selected_models_to_empty() {
+    let state: ManagedState = serde_json::from_value(serde_json::json!({
+        "profileDir": "C:/Users/example/.codex",
+        "mode": "gateway",
+        "accountId": null,
+        "apiKeyId": "key-1",
+        "gatewayBaseUrl": "http://localhost:48760/v1",
+        "providerId": "cm",
+        "updatedAt": 1
+    }))
+    .expect("legacy managed state");
+    assert!(state.managed_model_slugs.is_empty());
+
+    let marker: MarkerFile = serde_json::from_value(serde_json::json!({
+        "writer": "codexmanager",
+        "mode": "gateway",
+        "accountId": null,
+        "apiKeyId": "key-1",
+        "gatewayBaseUrl": "http://localhost:48760/v1",
+        "providerId": "cm",
+        "updatedAt": 1
+    }))
+    .expect("legacy marker");
+    assert!(marker.managed_model_slugs.is_empty());
+}
+
+#[test]
 fn legacy_marker_migrates_to_internal_marker() {
     let _env_lock = crate::test_env_guard();
     let dir = temp_profile("legacy-marker");
@@ -751,8 +1961,12 @@ fn legacy_marker_migrates_to_internal_marker() {
         mode: CodexProfileMode::DirectAccount,
         account_id: Some("acc-1".to_string()),
         api_key_id: None,
+        aggregate_api_id: None,
         gateway_base_url: None,
+        aggregate_api_base_url: None,
+        supports_websockets: None,
         provider_id: PROVIDER_ID.to_string(),
+        managed_model_slugs: Vec::new(),
         updated_at: now_ts(),
     };
     fs::write(

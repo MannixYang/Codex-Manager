@@ -4,18 +4,18 @@ use codexmanager_core::usage::{
     reset_credits_endpoint, usage_endpoint, ResetCreditsSnapshot,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{CACHE_CONTROL, PRAGMA};
 use reqwest::{Client, Proxy, Url};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::future::Future;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
-use tokio::runtime::{Builder, Runtime};
 
 use crate::account_plan::normalize_account_plan_value;
 
 static USAGE_HTTP_CLIENT: OnceLock<RwLock<Client>> = OnceLock::new();
 static SUBSCRIPTION_HTTP_CLIENT: OnceLock<RwLock<Client>> = OnceLock::new();
-static USAGE_HTTP_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 const USAGE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ENV_UPSTREAM_PROXY_URL: &str = "CODEXMANAGER_UPSTREAM_PROXY_URL";
 const USAGE_HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,6 +41,7 @@ const OAI_REQUEST_ID_HEADER: &str = "x-oai-request-id";
 const CF_RAY_HEADER: &str = "cf-ray";
 const AUTH_ERROR_HEADER: &str = "x-openai-authorization-error";
 const X_OPENAI_FEDRAMP_HEADER_NAME: &str = "x-openai-fedramp";
+const X_OPENAI_CODEX_LUNA_RESERVE_HEADER_NAME: &str = "x-openai-codex-luna-reserve";
 
 #[derive(Debug, Clone)]
 pub(crate) struct UsageActionHttpError {
@@ -48,9 +49,32 @@ pub(crate) struct UsageActionHttpError {
     pub(crate) message: String,
 }
 
+impl From<String> for UsageActionHttpError {
+    fn from(message: String) -> Self {
+        Self {
+            status: None,
+            message,
+        }
+    }
+}
+
 impl UsageActionHttpError {
     pub(crate) fn is_unauthorized(&self) -> bool {
         self.status == Some(reqwest::StatusCode::UNAUTHORIZED.as_u16())
+    }
+
+    /// A non-success response from a non-idempotent POST can still be emitted
+    /// after the upstream accepted the request. Keep the durable operation
+    /// pending for transport failures and retryable server responses.
+    pub(crate) fn is_ambiguous_non_idempotent(&self) -> bool {
+        match self.status {
+            None => true,
+            Some(status) => {
+                status == reqwest::StatusCode::REQUEST_TIMEOUT.as_u16()
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS.as_u16()
+                    || status >= 500
+            }
+        }
     }
 }
 
@@ -181,28 +205,6 @@ struct AccountsCheckEntitlement {
     has_active_subscription: Option<bool>,
 }
 
-/// 函数 `usage_http_runtime`
-///
-/// 作者: gaohongshun
-///
-/// 时间: 2026-04-02
-///
-/// # 参数
-/// 无
-///
-/// # 返回
-/// 返回函数执行结果
-fn usage_http_runtime() -> &'static Runtime {
-    USAGE_HTTP_RUNTIME.get_or_init(|| {
-        Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("usage-http")
-            .build()
-            .unwrap_or_else(|err| panic!("build usage http runtime failed: {err}"))
-    })
-}
-
 /// 函数 `run_usage_future`
 ///
 /// 作者: gaohongshun
@@ -214,11 +216,14 @@ fn usage_http_runtime() -> &'static Runtime {
 ///
 /// # 返回
 /// 返回函数执行结果
-fn run_usage_future<F>(future: F) -> F::Output
+#[cfg(test)]
+fn run_usage_future<F, T, E>(future: F) -> Result<T, E>
 where
-    F: Future,
+    F: Future<Output = Result<T, E>> + Send,
+    T: Send,
+    E: From<String> + Send,
 {
-    usage_http_runtime().block_on(future)
+    crate::runtime::service_runtime::run_sync(future).map_err(E::from)?
 }
 
 /// 函数 `extract_refresh_token_error_code`
@@ -580,6 +585,8 @@ fn format_refresh_token_status_error_with_headers(
 /// # 返回
 /// 返回函数执行结果
 fn build_usage_http_client() -> Client {
+    // Account maintenance uses the standard Codex identity, independently of
+    // the custom User-Agent configured for gateway forwarding.
     let default_headers = build_usage_http_default_headers();
     let builder = Client::builder()
         // 中文注释：轮询链路复用连接池可降低握手开销；不复用会在多账号刷新时放大短连接抖动。
@@ -597,6 +604,8 @@ fn build_usage_http_client() -> Client {
     builder.build().unwrap_or_else(|_| Client::new())
 }
 fn build_subscription_http_client() -> Client {
+    // Keep accounts/check on its browser endpoint header profile. A Codex
+    // User-Agent can trigger a Cloudflare challenge and an unnecessary token refresh.
     let builder = Client::builder()
         .connect_timeout(USAGE_HTTP_CONNECT_TIMEOUT)
         .timeout(USAGE_HTTP_TOTAL_TIMEOUT)
@@ -640,17 +649,17 @@ fn build_usage_http_default_headers() -> HeaderMap {
 /// 时间: 2026-04-02
 ///
 /// # 参数
-/// - workspace_id: 参数 workspace_id
+/// - chatgpt_account_id: 用于上游 `ChatGPT-Account-ID` 请求头的账号身份
 ///
 /// # 返回
 /// 返回函数执行结果
-fn build_usage_request_headers(workspace_id: Option<&str>, is_fedramp: bool) -> HeaderMap {
+fn build_usage_request_headers(chatgpt_account_id: Option<&str>, is_fedramp: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    if let Some(workspace_id) = workspace_id
+    if let Some(chatgpt_account_id) = chatgpt_account_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if let Ok(value) = HeaderValue::from_str(workspace_id) {
+        if let Ok(value) = HeaderValue::from_str(chatgpt_account_id) {
             if let Ok(name) = HeaderName::from_bytes(CHATGPT_ACCOUNT_ID_HEADER_NAME.as_bytes()) {
                 headers.insert(name, value);
             }
@@ -661,7 +670,19 @@ fn build_usage_request_headers(workspace_id: Option<&str>, is_fedramp: bool) -> 
             HeaderName::from_static(X_OPENAI_FEDRAMP_HEADER_NAME),
             HeaderValue::from_static("true"),
         );
+    } else {
+        // Match the official Codex usage request so eligible ChatGPT plans
+        // receive the optional Luna Reserve bucket.
+        headers.insert(
+            HeaderName::from_static(X_OPENAI_CODEX_LUNA_RESERVE_HEADER_NAME),
+            HeaderValue::from_static("1"),
+        );
     }
+    // The usage endpoint is a GET and may be served through an intermediary;
+    // an explicit refresh must observe the current reserve bucket rather than
+    // a previously cached response.
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
     headers
 }
 
@@ -1045,48 +1066,52 @@ fn current_upstream_proxy_url() -> Option<String> {
 ///
 /// # 返回
 /// 返回函数执行结果
+#[cfg(test)]
 pub(crate) fn fetch_usage_snapshot(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    fetch_usage_snapshot_with_auth_context(base_url, bearer, workspace_id, false)
+    fetch_usage_snapshot_with_auth_context(base_url, bearer, chatgpt_account_id, false)
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_usage_snapshot_with_auth_context(
     base_url: &str,
     auth_token: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     is_fedramp: bool,
 ) -> Result<serde_json::Value, String> {
     run_usage_future(fetch_usage_snapshot_async(
         base_url,
         auth_token,
-        workspace_id,
+        chatgpt_account_id,
         is_fedramp,
         None,
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_usage_snapshot_with_explicit_proxy(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     proxy_url: &str,
 ) -> Result<serde_json::Value, String> {
     fetch_usage_snapshot_with_auth_context_and_explicit_proxy(
         base_url,
         bearer,
-        workspace_id,
+        chatgpt_account_id,
         false,
         proxy_url,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_usage_snapshot_with_auth_context_and_explicit_proxy(
     base_url: &str,
     auth_token: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     is_fedramp: bool,
     proxy_url: &str,
 ) -> Result<serde_json::Value, String> {
@@ -1094,29 +1119,31 @@ pub(crate) fn fetch_usage_snapshot_with_auth_context_and_explicit_proxy(
     run_usage_future(fetch_usage_snapshot_async(
         base_url,
         auth_token,
-        workspace_id,
+        chatgpt_account_id,
         is_fedramp,
         Some(proxy_url.as_str()),
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_reset_credits_snapshot(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
 ) -> Result<ResetCreditsSnapshot, UsageActionHttpError> {
     run_usage_future(fetch_reset_credits_snapshot_async(
         base_url,
         bearer,
-        workspace_id,
+        chatgpt_account_id,
         None,
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_reset_credits_snapshot_with_explicit_proxy(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     proxy_url: &str,
 ) -> Result<ResetCreditsSnapshot, UsageActionHttpError> {
     let proxy_url =
@@ -1127,30 +1154,32 @@ pub(crate) fn fetch_reset_credits_snapshot_with_explicit_proxy(
     run_usage_future(fetch_reset_credits_snapshot_async(
         base_url,
         bearer,
-        workspace_id,
+        chatgpt_account_id,
         Some(proxy_url.as_str()),
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn consume_reset_credit_request(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     redeem_request_id: &str,
 ) -> Result<(), UsageActionHttpError> {
     run_usage_future(consume_reset_credit_request_async(
         base_url,
         bearer,
-        workspace_id,
+        chatgpt_account_id,
         redeem_request_id,
         None,
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn consume_reset_credit_request_with_explicit_proxy(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     redeem_request_id: &str,
     proxy_url: &str,
 ) -> Result<(), UsageActionHttpError> {
@@ -1162,7 +1191,7 @@ pub(crate) fn consume_reset_credit_request_with_explicit_proxy(
     run_usage_future(consume_reset_credit_request_async(
         base_url,
         bearer,
-        workspace_id,
+        chatgpt_account_id,
         redeem_request_id,
         Some(proxy_url.as_str()),
     ))
@@ -1170,7 +1199,7 @@ pub(crate) fn consume_reset_credit_request_with_explicit_proxy(
 
 fn reset_credit_request_headers(
     base_url: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
 ) -> Result<HeaderMap, UsageActionHttpError> {
     let endpoint = reset_credits_endpoint(base_url);
     let url = Url::parse(&endpoint).map_err(|error| UsageActionHttpError {
@@ -1185,7 +1214,7 @@ fn reset_credit_request_headers(
     }
     let origin = url.origin().ascii_serialization();
     let referer = format!("{origin}/");
-    let mut headers = build_usage_request_headers(workspace_id, false);
+    let mut headers = build_usage_request_headers(chatgpt_account_id, false);
     headers.insert(
         reqwest::header::ACCEPT,
         HeaderValue::from_static("application/json"),
@@ -1211,14 +1240,14 @@ fn reset_credit_request_headers(
     Ok(headers)
 }
 
-async fn fetch_reset_credits_snapshot_async(
+pub(crate) async fn fetch_reset_credits_snapshot_async(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     explicit_proxy_url: Option<&str>,
 ) -> Result<ResetCreditsSnapshot, UsageActionHttpError> {
     let url = reset_credits_endpoint(base_url);
-    let request_headers = reset_credit_request_headers(base_url, workspace_id)?;
+    let request_headers = reset_credit_request_headers(base_url, chatgpt_account_id)?;
     let build_request = |client: Client| {
         client
             .get(&url)
@@ -1273,15 +1302,15 @@ async fn fetch_reset_credits_snapshot_async(
     Ok(parse_reset_credits_snapshot(&value))
 }
 
-async fn consume_reset_credit_request_async(
+pub(crate) async fn consume_reset_credit_request_async(
     base_url: &str,
     bearer: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     redeem_request_id: &str,
     explicit_proxy_url: Option<&str>,
 ) -> Result<(), UsageActionHttpError> {
     let url = reset_credits_consume_endpoint(base_url);
-    let request_headers = reset_credit_request_headers(base_url, workspace_id)?;
+    let request_headers = reset_credit_request_headers(base_url, chatgpt_account_id)?;
     let build_request = |client: Client| {
         client
             .post(&url)
@@ -1295,26 +1324,17 @@ async fn consume_reset_credit_request_async(
             message,
         }
     })?;
-    let response = match build_request(client).send().await {
-        Ok(response) => response,
-        Err(first_error) => {
-            let retry_client =
-                refresh_usage_http_client_for_proxy(explicit_proxy_url).map_err(|message| {
-                    UsageActionHttpError {
-                        status: None,
-                        message,
-                    }
-                })?;
-            build_request(retry_client).send().await.map_err(|second_error| {
-                UsageActionHttpError {
-                    status: None,
-                    message: format!(
-                        "request reset credit consume failed: {first_error}; retry_after_client_rebuild: {second_error}"
-                    ),
-                }
-            })?
-        }
-    };
+    // This POST is non-idempotent. A reqwest send error does not prove that the
+    // request stayed local; retrying with a rebuilt client could redeem the same
+    // credit twice. Leave the durable operation pending so the caller can report
+    // an unknown outcome and reconcile it before attempting another operation.
+    let response = build_request(client)
+        .send()
+        .await
+        .map_err(|error| UsageActionHttpError {
+            status: None,
+            message: format!("request reset credit consume failed: {error}"),
+        })?;
     let status = response.status();
     let headers = response.headers().clone();
     let body = read_response_text(response, USAGE_HTTP_TOTAL_TIMEOUT).await;
@@ -1352,6 +1372,7 @@ async fn consume_reset_credit_request_async(
 ///
 /// # 返回
 /// 返回函数执行结果
+#[cfg(test)]
 pub(crate) fn fetch_account_subscription(
     base_url: &str,
     bearer: &str,
@@ -1367,6 +1388,7 @@ pub(crate) fn fetch_account_subscription(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_account_subscription_with_explicit_proxy(
     base_url: &str,
     bearer: &str,
@@ -1397,16 +1419,16 @@ pub(crate) fn fetch_account_subscription_with_explicit_proxy(
 ///
 /// # 返回
 /// 返回函数执行结果
-async fn fetch_usage_snapshot_async(
+pub(crate) async fn fetch_usage_snapshot_async(
     base_url: &str,
     auth_token: &str,
-    workspace_id: Option<&str>,
+    chatgpt_account_id: Option<&str>,
     is_fedramp: bool,
     explicit_proxy_url: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     // 调用上游用量接口
     let url = usage_endpoint(base_url);
-    let request_headers = build_usage_request_headers(workspace_id, is_fedramp);
+    let request_headers = build_usage_request_headers(chatgpt_account_id, is_fedramp);
     let authorization = crate::agent_identity::format_upstream_authorization(auth_token);
     let build_request = |client: Client| {
         let mut req = client.get(&url).header("Authorization", &authorization);
@@ -1540,7 +1562,7 @@ async fn fetch_accounts_check_response_async(
 ///
 /// # 返回
 /// 返回函数执行结果
-async fn fetch_account_subscription_async(
+pub(crate) async fn fetch_account_subscription_async(
     base_url: &str,
     bearer: &str,
     account_id: &str,
@@ -1602,6 +1624,7 @@ async fn fetch_account_subscription_async(
 ///
 /// # 返回
 /// 返回函数执行结果
+#[cfg(test)]
 pub(crate) fn refresh_access_token(
     issuer: &str,
     client_id: &str,
@@ -1615,6 +1638,7 @@ pub(crate) fn refresh_access_token(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn refresh_access_token_with_explicit_proxy(
     issuer: &str,
     client_id: &str,
@@ -1643,7 +1667,7 @@ pub(crate) fn refresh_access_token_with_explicit_proxy(
 ///
 /// # 返回
 /// 返回函数执行结果
-async fn refresh_access_token_async(
+pub(crate) async fn refresh_access_token_async(
     issuer: &str,
     client_id: &str,
     refresh_token: &str,
@@ -1693,21 +1717,19 @@ async fn refresh_access_token_async(
 }
 
 fn usage_http_client_for_proxy(explicit_proxy_url: Option<&str>) -> Result<Client, String> {
-    match explicit_proxy_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(proxy_url) => build_usage_http_client_with_explicit_proxy(proxy_url),
+    match explicit_proxy_url {
+        Some(proxy_url) => {
+            build_usage_http_client_with_explicit_proxy(&normalize_explicit_proxy_url(proxy_url)?)
+        }
         None => Ok(usage_http_client()),
     }
 }
 
 fn refresh_usage_http_client_for_proxy(explicit_proxy_url: Option<&str>) -> Result<Client, String> {
-    match explicit_proxy_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(proxy_url) => build_usage_http_client_with_explicit_proxy(proxy_url),
+    match explicit_proxy_url {
+        Some(proxy_url) => {
+            build_usage_http_client_with_explicit_proxy(&normalize_explicit_proxy_url(proxy_url)?)
+        }
         None => {
             rebuild_usage_http_client();
             Ok(usage_http_client())
@@ -1716,11 +1738,10 @@ fn refresh_usage_http_client_for_proxy(explicit_proxy_url: Option<&str>) -> Resu
 }
 
 fn subscription_http_client_for_proxy(explicit_proxy_url: Option<&str>) -> Result<Client, String> {
-    match explicit_proxy_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(proxy_url) => build_subscription_http_client_with_explicit_proxy(proxy_url),
+    match explicit_proxy_url {
+        Some(proxy_url) => build_subscription_http_client_with_explicit_proxy(
+            &normalize_explicit_proxy_url(proxy_url)?,
+        ),
         None => Ok(subscription_http_client()),
     }
 }
@@ -1728,11 +1749,10 @@ fn subscription_http_client_for_proxy(explicit_proxy_url: Option<&str>) -> Resul
 fn refresh_subscription_http_client_for_proxy(
     explicit_proxy_url: Option<&str>,
 ) -> Result<Client, String> {
-    match explicit_proxy_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(proxy_url) => build_subscription_http_client_with_explicit_proxy(proxy_url),
+    match explicit_proxy_url {
+        Some(proxy_url) => build_subscription_http_client_with_explicit_proxy(
+            &normalize_explicit_proxy_url(proxy_url)?,
+        ),
         None => {
             rebuild_subscription_http_client();
             Ok(subscription_http_client())
@@ -1791,6 +1811,8 @@ fn build_usage_http_client_with_explicit_proxy(proxy_url: &str) -> Result<Client
 }
 
 fn build_subscription_http_client_with_explicit_proxy(proxy_url: &str) -> Result<Client, String> {
+    // Match the subscription client above; gateway User-Agent overrides must
+    // not reach accounts/check through an account proxy either.
     let builder = Client::builder()
         .connect_timeout(USAGE_HTTP_CONNECT_TIMEOUT)
         .timeout(USAGE_HTTP_TOTAL_TIMEOUT)

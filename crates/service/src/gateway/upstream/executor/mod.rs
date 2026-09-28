@@ -20,6 +20,7 @@ pub(super) enum GatewayUpstreamRouteKind {
     AccountRotation,
     AggregateApi,
     HybridAccountFirst,
+    HybridAggregateFirst,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,9 @@ pub(super) fn resolve_gateway_upstream_execution_plan(
     let route_kind = match rotation_strategy {
         crate::apikey_profile::ROTATION_AGGREGATE_API => GatewayUpstreamRouteKind::AggregateApi,
         crate::apikey_profile::ROTATION_HYBRID => GatewayUpstreamRouteKind::HybridAccountFirst,
+        crate::apikey_profile::ROTATION_HYBRID_AGGREGATE_FIRST => {
+            GatewayUpstreamRouteKind::HybridAggregateFirst
+        }
         _ => GatewayUpstreamRouteKind::AccountRotation,
     };
     GatewayUpstreamExecutionPlan {
@@ -62,7 +66,7 @@ pub(super) enum CandidateUpstreamDecision {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_candidate_upstream_flow<F>(
+pub(super) async fn execute_candidate_upstream_flow<F>(
     executor_kind: GatewayUpstreamExecutorKind,
     storage: &Storage,
     method: &reqwest::Method,
@@ -89,72 +93,81 @@ where
     F: FnMut(Option<&str>, u16, Option<&str>),
 {
     match executor_kind {
-        GatewayUpstreamExecutorKind::CodexResponses => codex::execute(
-            storage,
-            method,
-            request_ctx,
-            incoming_headers,
-            body,
-            is_stream,
-            base,
-            path,
-            primary_url,
-            alt_url,
-            request_deadline,
-            upstream_fallback_base,
-            account,
-            token,
-            strip_session_affinity,
-            debug,
-            allow_openai_fallback,
-            disable_challenge_stateless_retry,
-            has_more_candidates,
-            log_gateway_result,
-        ),
-        GatewayUpstreamExecutorKind::Claude => claude::execute(
-            storage,
-            method,
-            request_ctx,
-            incoming_headers,
-            body,
-            is_stream,
-            base,
-            path,
-            primary_url,
-            alt_url,
-            request_deadline,
-            upstream_fallback_base,
-            account,
-            token,
-            strip_session_affinity,
-            debug,
-            allow_openai_fallback,
-            disable_challenge_stateless_retry,
-            has_more_candidates,
-            log_gateway_result,
-        ),
-        GatewayUpstreamExecutorKind::Gemini => gemini::execute(
-            storage,
-            method,
-            request_ctx,
-            incoming_headers,
-            body,
-            is_stream,
-            base,
-            path,
-            primary_url,
-            alt_url,
-            request_deadline,
-            upstream_fallback_base,
-            account,
-            token,
-            strip_session_affinity,
-            debug,
-            allow_openai_fallback,
-            disable_challenge_stateless_retry,
-            has_more_candidates,
-            log_gateway_result,
-        ),
+        GatewayUpstreamExecutorKind::CodexResponses => {
+            codex::execute(
+                storage,
+                method,
+                request_ctx,
+                incoming_headers,
+                body,
+                is_stream,
+                base,
+                path,
+                primary_url,
+                alt_url,
+                request_deadline,
+                upstream_fallback_base,
+                account,
+                token,
+                strip_session_affinity,
+                debug,
+                allow_openai_fallback,
+                disable_challenge_stateless_retry,
+                has_more_candidates,
+                log_gateway_result,
+            )
+            .await
+        }
+        GatewayUpstreamExecutorKind::Claude => {
+            claude::execute(
+                storage,
+                method,
+                request_ctx,
+                incoming_headers,
+                body,
+                is_stream,
+                base,
+                path,
+                primary_url,
+                alt_url,
+                request_deadline,
+                upstream_fallback_base,
+                account,
+                token,
+                strip_session_affinity,
+                debug,
+                allow_openai_fallback,
+                disable_challenge_stateless_retry,
+                has_more_candidates,
+                log_gateway_result,
+            )
+            .await
+        }
+        GatewayUpstreamExecutorKind::Gemini => {
+            gemini::execute(
+                storage,
+                method,
+                request_ctx,
+                incoming_headers,
+                body,
+                is_stream,
+                base,
+                path,
+                primary_url,
+                alt_url,
+                request_deadline,
+                upstream_fallback_base,
+                account,
+                token,
+                strip_session_affinity,
+                debug,
+                allow_openai_fallback,
+                disable_challenge_stateless_retry,
+                has_more_candidates,
+                log_gateway_result,
+            )
+            .await
+        }
     }
 }
 

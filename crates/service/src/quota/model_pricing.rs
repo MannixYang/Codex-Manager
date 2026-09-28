@@ -71,6 +71,7 @@ pub(crate) fn wildcard_matches(pattern: &str, value: &str) -> bool {
 }
 
 pub(crate) fn load_catalog_prices(storage: &Storage) -> Result<Vec<CatalogModelPrice>, String> {
+    let storage = crate::account::remote_storage::AccountStorage::new(storage);
     storage
         .list_managed_models_v2(true)
         .map_err(|err| format!("list model catalog V2 prices failed: {err}"))
@@ -99,9 +100,10 @@ pub(crate) fn resolve_model_price_from_catalog(
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("unknown") {
         return None;
     }
+    let catalog_slug = crate::models_v2::policy_catalog_slug(normalized);
     let price = prices
         .iter()
-        .find(|price| price.model_slug.eq_ignore_ascii_case(normalized))?;
+        .find(|price| price.model_slug.eq_ignore_ascii_case(catalog_slug))?;
     if price.price_status == "missing" {
         return None;
     }

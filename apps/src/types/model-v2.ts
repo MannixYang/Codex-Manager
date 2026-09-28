@@ -1,6 +1,7 @@
 export type ManagedModelOriginV2 = "builtin" | "custom";
 export type ModelPriceStatusV2 = "official" | "estimated" | "custom" | "missing";
 export type ModelInstructionsModeV2 = "passthrough" | "fallback" | "override";
+export type ModelFastPolicyV2 = "passthrough" | "filter" | "force" | "block";
 export type ModelVisibilityV2 = "list" | "hide";
 export type ModelRouteSourceKindV2 = "account_pool" | "aggregate_api";
 export type ModelRouteBatchModeV2 = "merge" | "replace";
@@ -71,6 +72,7 @@ export interface ManagedModelV2 {
   capabilities: Record<string, unknown>;
   instructionsMode: ModelInstructionsModeV2;
   instructionsText: string | null;
+  fastPolicy: ModelFastPolicyV2;
   builtinRevision: number | null;
   userEdited: boolean;
   price: ModelPriceV2;
@@ -93,6 +95,32 @@ export interface ModelCatalogV2Stats {
 export interface ManagedModelListV2Result {
   items: ManagedModelV2[];
   stats: ModelCatalogV2Stats;
+}
+
+export interface ModelPriceSourceSyncSummaryV2 {
+  name: string;
+  url: string;
+  status: "ok" | "error";
+  providers: number;
+  modelsSeen: number;
+  pricedModels: number;
+  skippedNonUsd: number;
+  skippedMissingTextPrice: number;
+  skippedSubscription: number;
+  skippedTiers: number;
+  error?: string;
+}
+
+export interface ManagedModelPriceSyncV2Result {
+  sources: ModelPriceSourceSyncSummaryV2[];
+  catalogPrices: number;
+  scannedModels: number;
+  updated: number;
+  unchanged: number;
+  preservedCustom: number;
+  unmatched: number;
+  ambiguous: number;
+  updatedSlugs: string[];
 }
 
 export interface ManagedModelV2Upsert {

@@ -7,11 +7,22 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as UpstreamCloseFrame;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// A Responses response.create frame can contain several inline image data URLs. Match the
+// service-side bounded limit so the Web UI bridge cannot truncate a valid frame first.
+const GATEWAY_WS_MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+fn gateway_websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(GATEWAY_WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(GATEWAY_WS_MAX_MESSAGE_BYTES))
+}
 
 pub(super) fn target_url(service_addr: &str, uri: &axum::http::Uri) -> String {
     let service_addr = service_addr.trim().trim_end_matches('/');
@@ -159,6 +170,11 @@ async fn relay(
                     }
                 };
                 let client_closed = matches!(client_message, Message::Close(_));
+                if client_closed {
+                    // Receiving Close queues its reply; flush it before dropping
+                    // this leg or waiting on the other peer to avoid client 1006.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), client.flush()).await;
+                }
                 if let Some(message) = client_message_to_upstream(client_message) {
                     if let Err(err) = upstream.send(message).await {
                         log::warn!("event=web_gateway_websocket_upstream_send_failed err={err}");
@@ -184,6 +200,9 @@ async fn relay(
                     }
                 };
                 let upstream_closed = matches!(upstream_message, UpstreamMessage::Close(_));
+                if upstream_closed {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), upstream.flush()).await;
+                }
                 if let Some(message) = upstream_message_to_client(upstream_message) {
                     if let Err(err) = client.send(message).await {
                         log::warn!("event=web_gateway_websocket_client_send_failed err={err}");
@@ -203,7 +222,9 @@ pub(super) async fn proxy(state: Arc<AppState>, mut parts: axum::http::request::
     let target_url = target_url(state.service_addr.as_str(), &parts.uri);
     let incoming_headers = parts.headers.clone();
     let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-        Ok(upgrade) => upgrade,
+        Ok(upgrade) => upgrade
+            .max_message_size(GATEWAY_WS_MAX_MESSAGE_BYTES)
+            .max_frame_size(GATEWAY_WS_MAX_MESSAGE_BYTES),
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -234,7 +255,7 @@ pub(super) async fn proxy(state: Arc<AppState>, mut parts: axum::http::request::
 
     let connect_result = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(upstream_request),
+        connect_async_with_config(upstream_request, Some(gateway_websocket_config()), false),
     )
     .await;
     let (upstream, upstream_response) = match connect_result {

@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  Link as LinkIcon,
   PencilLine,
   Plus,
   RefreshCw,
@@ -19,6 +20,7 @@ import { toast } from "sonner";
 
 import { PageHeader, MetricCard, PageWorkspace } from "@/components/layout/page-workspace";
 import { AggregateApiModal } from "@/components/modals/aggregate-api-modal";
+import { AggregateApiModelAssociationModal } from "@/components/modals/aggregate-api-model-association-modal";
 import { ConfirmDialog } from "@/components/modals/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -51,7 +53,18 @@ import { useDesktopPageActive } from "@/hooks/useDesktopPageActive";
 import { usePageTransitionReady } from "@/hooks/usePageTransitionReady";
 import { useRuntimeCapabilities } from "@/hooks/useRuntimeCapabilities";
 import { accountClient } from "@/lib/api/account-client";
-import { aggregateApiProviderMatchesFilter } from "@/lib/aggregate-api-provider";
+import { CODEX_PROFILE_CANDIDATES_QUERY_KEY } from "@/lib/api/codex-profile-client";
+import {
+  buildAggregateApiListQueryKey,
+  buildApiKeyListQueryKey,
+  buildManagedModelListQueryKey,
+  buildManagedModelSelectorQueryKey,
+  normalizeQueryServiceAddress,
+} from "@/lib/api/account-query-keys";
+import {
+  aggregateApiProviderMatchesFilter,
+  aggregateApiStatusMatchesFilter,
+} from "@/lib/aggregate-api-provider";
 import { useI18n } from "@/lib/i18n/provider";
 import { useAppStore } from "@/lib/store/useAppStore";
 import { copyTextToClipboard } from "@/lib/utils/clipboard";
@@ -60,6 +73,7 @@ import type {
   AggregateApi,
   AggregateApiBalanceSnapshot,
   AggregateApiSecretResult,
+  AggregateApiFetchedModel,
 } from "@/types/api-key";
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -112,6 +126,17 @@ export default function AggregateApiPage() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const serviceStatus = useAppStore((state) => state.serviceStatus);
+  const serviceAddr = normalizeQueryServiceAddress(serviceStatus.addr);
+  const aggregateApiListQueryKey = buildAggregateApiListQueryKey(serviceAddr);
+  const apiKeyListQueryKey = buildApiKeyListQueryKey(serviceAddr);
+  const managedModelListQueryKey = buildManagedModelListQueryKey(serviceAddr, true);
+  const managedModelPublicListQueryKey = buildManagedModelListQueryKey(
+    serviceAddr,
+    false,
+  );
+  const managedModelSelectorQueryKey =
+    buildManagedModelSelectorQueryKey(serviceAddr);
+  const startupSnapshotQueryKey = ["startup-snapshot", serviceAddr] as const;
   const { canAccessManagementRpc } = useRuntimeCapabilities();
   const isServiceReady = canAccessManagementRpc && serviceStatus.connected;
   const isPageActive = useDesktopPageActive("/aggregate-api/");
@@ -123,6 +148,7 @@ export default function AggregateApiPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [providerFilter, setProviderFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [revealedSecrets, setRevealedSecrets] = useState<
     Record<string, AggregateApiSecretResult>
   >({});
@@ -132,10 +158,14 @@ export default function AggregateApiPage() {
     null,
   );
   const [togglingApiId, setTogglingApiId] = useState<string | null>(null);
+  const [associationApiId, setAssociationApiId] = useState<string | null>(null);
+  const [associationItems, setAssociationItems] = useState<AggregateApiFetchedModel[]>([]);
+  const [fetchingModelsApiId, setFetchingModelsApiId] = useState<string | null>(null);
+  const [associatingModels, setAssociatingModels] = useState(false);
 
   const { data: aggregateApis = [], isLoading } = useQuery({
-    queryKey: ["aggregate-apis"],
-    queryFn: () => accountClient.listAggregateApis(),
+    queryKey: aggregateApiListQueryKey,
+    queryFn: () => accountClient.listAggregateApis(serviceAddr),
     enabled: isQueryEnabled,
     staleTime: 60_000,
     retry: 1,
@@ -146,6 +176,8 @@ export default function AggregateApiPage() {
     if (isPageActive) return;
     const frameId = window.requestAnimationFrame(() => {
       setModalOpen(false);
+      setAssociationApiId(null);
+      setAssociationItems([]);
       setEditingId(null);
       setDeleteId(null);
       setRevealedSecrets({});
@@ -153,18 +185,34 @@ export default function AggregateApiPage() {
     return () => window.cancelAnimationFrame(frameId);
   }, [isPageActive]);
 
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      setModalOpen(false);
+      setAssociationApiId(null);
+      setAssociationItems([]);
+      setEditingId(null);
+      setDeleteId(null);
+      setRevealedSecrets({});
+    });
+    return () => {
+      active = false;
+    };
+  }, [serviceAddr]);
+
   const editingApi = useMemo(
     () => aggregateApis.find((api) => api.id === editingId) || null,
     [aggregateApis, editingId],
   );
   const filteredApis = useMemo(
     () =>
-      providerFilter === "all"
-        ? aggregateApis
-        : aggregateApis.filter((api) =>
-            aggregateApiProviderMatchesFilter(api.providerType, providerFilter),
-          ),
-    [aggregateApis, providerFilter],
+      aggregateApis.filter(
+        (api) =>
+          aggregateApiProviderMatchesFilter(api.providerType, providerFilter) &&
+          aggregateApiStatusMatchesFilter(api.status, statusFilter),
+      ),
+    [aggregateApis, providerFilter, statusFilter],
   );
   const defaultCreateSort = useMemo(
     () =>
@@ -179,13 +227,19 @@ export default function AggregateApiPage() {
   const failedCount = aggregateApis.filter((api) => api.lastTestStatus === "failed").length;
 
   const deleteMutation = useMutation({
-    mutationFn: (apiId: string) => accountClient.deleteAggregateApi(apiId),
+    mutationFn: (apiId: string) =>
+      accountClient.deleteAggregateApi(apiId, serviceAddr),
     onSuccess: async () => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["aggregate-apis"] }),
-        queryClient.invalidateQueries({ queryKey: ["managed-models-v2"] }),
-        queryClient.invalidateQueries({ queryKey: ["apikeys"] }),
-        queryClient.invalidateQueries({ queryKey: ["startup-snapshot"] }),
+        queryClient.invalidateQueries({ queryKey: aggregateApiListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: managedModelListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: managedModelPublicListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: managedModelSelectorQueryKey }),
+        queryClient.invalidateQueries({ queryKey: apiKeyListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: startupSnapshotQueryKey }),
+        queryClient.invalidateQueries({
+          queryKey: CODEX_PROFILE_CANDIDATES_QUERY_KEY,
+        }),
       ]);
       toast.success(t("聚合 API 已删除"));
     },
@@ -195,7 +249,8 @@ export default function AggregateApiPage() {
   });
 
   const testMutation = useMutation({
-    mutationFn: (apiId: string) => accountClient.testAggregateApiConnection(apiId),
+    mutationFn: (apiId: string) =>
+      accountClient.testAggregateApiConnection(apiId, serviceAddr),
     onMutate: (apiId) => setTestingApiId(apiId),
     onSuccess: (result) => {
       if (result.ok) {
@@ -206,12 +261,13 @@ export default function AggregateApiPage() {
     },
     onSettled: async (_result, _error, apiId) => {
       setTestingApiId((current) => (current === apiId ? null : current));
-      await queryClient.invalidateQueries({ queryKey: ["aggregate-apis"] });
+      await queryClient.invalidateQueries({ queryKey: aggregateApiListQueryKey });
     },
   });
 
   const balanceMutation = useMutation({
-    mutationFn: (apiId: string) => accountClient.refreshAggregateApiBalance(apiId),
+    mutationFn: (apiId: string) =>
+      accountClient.refreshAggregateApiBalance(apiId, serviceAddr),
     onMutate: (apiId) => setRefreshingBalanceId(apiId),
     onSuccess: (result) => {
       if (result.ok) toast.success(t("余额已刷新"));
@@ -219,7 +275,7 @@ export default function AggregateApiPage() {
     },
     onSettled: async (_result, _error, apiId) => {
       setRefreshingBalanceId((current) => (current === apiId ? null : current));
-      await queryClient.invalidateQueries({ queryKey: ["aggregate-apis"] });
+      await queryClient.invalidateQueries({ queryKey: aggregateApiListQueryKey });
     },
   });
 
@@ -228,13 +284,16 @@ export default function AggregateApiPage() {
       accountClient.updateAggregateApi(api.id, {
         supplierName: api.supplierName || api.url,
         status: enabled ? "active" : "disabled",
-      }),
+      }, serviceAddr),
     onMutate: ({ api }) => setTogglingApiId(api.id),
     onSuccess: async () => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["aggregate-apis"] }),
-        queryClient.invalidateQueries({ queryKey: ["apikeys"] }),
-        queryClient.invalidateQueries({ queryKey: ["startup-snapshot"] }),
+        queryClient.invalidateQueries({ queryKey: aggregateApiListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: apiKeyListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: startupSnapshotQueryKey }),
+        queryClient.invalidateQueries({
+          queryKey: CODEX_PROFILE_CANDIDATES_QUERY_KEY,
+        }),
       ]);
       toast.success(t("状态已更新"));
     },
@@ -255,12 +314,67 @@ export default function AggregateApiPage() {
     }
     setLoadingSecretId(apiId);
     try {
-      const secret = await accountClient.readAggregateApiSecret(apiId);
+      const secret = await accountClient.readAggregateApiSecret(apiId, serviceAddr);
       setRevealedSecrets((current) => ({ ...current, [apiId]: secret }));
     } catch (error) {
       toast.error(`${t("读取密钥失败")}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setLoadingSecretId(null);
+    }
+  };
+
+  const associationApi = associationApiId
+    ? aggregateApis.find((api) => api.id === associationApiId) || null
+    : null;
+
+  const openAssociation = async (apiId: string) => {
+    setFetchingModelsApiId(apiId);
+    try {
+      const result = await accountClient.fetchAggregateApiModels(apiId, serviceAddr);
+      setAssociationApiId(apiId);
+      setAssociationItems(result.items);
+    } catch (error) {
+      toast.error(`${t("拉取模型失败")}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setFetchingModelsApiId(null);
+    }
+  };
+
+  const associateModels = async (upstreamModels: string[]) => {
+    if (!associationApiId) return;
+    setAssociatingModels(true);
+    try {
+      const selectedSet = new Set(upstreamModels);
+      const displayNames = Object.fromEntries(
+        associationItems
+          .filter((item) => selectedSet.has(item.upstreamModel) && item.displayName)
+          .map((item) => [item.upstreamModel, item.displayName as string]),
+      );
+      const result = await accountClient.associateAggregateApiModels(
+        associationApiId,
+        upstreamModels,
+        displayNames,
+        serviceAddr,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: aggregateApiListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: managedModelListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: managedModelPublicListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: managedModelSelectorQueryKey }),
+        queryClient.invalidateQueries({ queryKey: startupSnapshotQueryKey }),
+        queryClient.invalidateQueries({ queryKey: apiKeyListQueryKey }),
+      ]);
+      toast.success(t("关联完成：新增模型 {created}，追加 route {added}，未变更 {unchanged}", {
+        created: result.createdModels.length,
+        added: result.addedRoutes.length,
+        unchanged: result.unchangedRoutes.length,
+      }));
+      setAssociationApiId(null);
+      setAssociationItems([]);
+    } catch (error) {
+      toast.error(`${t("关联模型失败")}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setAssociatingModels(false);
     }
   };
 
@@ -270,7 +384,7 @@ export default function AggregateApiPage() {
         <PageHeader
           eyebrow={t("显式路由")}
           title={t("聚合 API")}
-          description={t("这里只管理上游连接；模型路由在“模型管理”中显式配置，页面不会访问供应商 `/models`。")}
+          description={t("不会自动发现上游模型；管理员可主动拉取并选择性关联到模型目录 V2。")}
           actions={
             <Button
               size="sm"
@@ -302,18 +416,42 @@ export default function AggregateApiPage() {
                   {t("连通性测试只使用已配置路由对应的模型。")}
                 </p>
               </div>
-              <Select value={providerFilter} onValueChange={(value) => setProviderFilter(value || "all")}>
-                <SelectTrigger className="h-9 w-[150px]"><SelectValue /></SelectTrigger>
-                <SelectContent><SelectGroup>
-                  <SelectItem value="all">{t("全部类型")}</SelectItem>
-                  <SelectItem value="codex">Codex</SelectItem>
-                  <SelectItem value="claude">Claude</SelectItem>
-                  <SelectItem value="gemini">Gemini</SelectItem>
-                  <SelectItem value="compatible">
-                    {t("通用兼容（Codex + Claude）")}
-                  </SelectItem>
-                </SelectGroup></SelectContent>
-              </Select>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Select
+                  value={statusFilter}
+                  onValueChange={(value) => setStatusFilter(value || "all")}
+                >
+                  <SelectTrigger className="h-9 w-[130px]" aria-label={t("状态")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="all">{t("全部状态")}</SelectItem>
+                      <SelectItem value="active">{t("已启用")}</SelectItem>
+                      <SelectItem value="disabled">{t("已禁用")}</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <Select
+                  value={providerFilter}
+                  onValueChange={(value) => setProviderFilter(value || "all")}
+                >
+                  <SelectTrigger className="h-9 w-[150px]" aria-label={t("类型")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="all">{t("全部类型")}</SelectItem>
+                      <SelectItem value="codex">Codex</SelectItem>
+                      <SelectItem value="claude">Claude</SelectItem>
+                      <SelectItem value="gemini">Gemini</SelectItem>
+                      <SelectItem value="compatible">
+                        {t("通用兼容（Codex + Claude）")}
+                      </SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
           </CardHeader>
           <CardContent className="p-0">
@@ -322,6 +460,7 @@ export default function AggregateApiPage() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>{t("供应商")}</TableHead>
+                    <TableHead className="w-[84px]">{t("顺序值")}</TableHead>
                     <TableHead>{t("类型")}</TableHead>
                     <TableHead>{t("密钥")}</TableHead>
                     <TableHead>{t("模型路由")}</TableHead>
@@ -335,15 +474,17 @@ export default function AggregateApiPage() {
                   {isLoading ? (
                     Array.from({ length: 4 }).map((_, index) => (
                       <TableRow key={index}>
-                        {Array.from({ length: 8 }).map((__, cell) => (
+                        {Array.from({ length: 9 }).map((__, cell) => (
                           <TableCell key={cell}><Skeleton className="h-7 w-full" /></TableCell>
                         ))}
                       </TableRow>
                     ))
                   ) : filteredApis.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={8} className="h-48 text-center text-muted-foreground">
-                        {t("暂无聚合 API，点击右上角新建")}
+                      <TableCell colSpan={9} className="h-48 text-center text-muted-foreground">
+                        {aggregateApis.length === 0
+                          ? t("暂无聚合 API，点击右上角新建")
+                          : t("没有匹配当前筛选的聚合 API")}
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -359,6 +500,9 @@ export default function AggregateApiPage() {
                             <div className="mt-1 text-[10px] text-muted-foreground">
                               {t("创建时间")}: {formatTsFromSeconds(api.createdAt, "-")}
                             </div>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs tabular-nums">
+                            {api.sort}
                           </TableCell>
                           <TableCell>
                             <Badge variant="secondary">
@@ -435,6 +579,14 @@ export default function AggregateApiPage() {
                           </TableCell>
                           <TableCell>
                             <div className="flex justify-end gap-1">
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={<Button type="button" variant="ghost" size="icon" aria-label={t("拉取并关联模型")} disabled={fetchingModelsApiId === api.id} onClick={() => void openAssociation(api.id)} />}
+                                >
+                                  <LinkIcon className={`h-4 w-4 ${fetchingModelsApiId === api.id ? "animate-pulse" : ""}`} />
+                                </TooltipTrigger>
+                                <TooltipContent>{t("拉取并关联模型")}</TooltipContent>
+                              </Tooltip>
                               <Button type="button" variant="ghost" size="icon" aria-label={t("编辑聚合 API")} onClick={() => { setEditingId(api.id); setModalOpen(true); }}>
                                 <PencilLine className="h-4 w-4" />
                               </Button>
@@ -455,10 +607,26 @@ export default function AggregateApiPage() {
       </PageWorkspace>
 
       <AggregateApiModal
+        key={serviceAddr || "default"}
         open={modalOpen}
         onOpenChange={setModalOpen}
         aggregateApi={editingApi}
         defaultSort={defaultCreateSort}
+        serviceAddr={serviceAddr}
+      />
+
+      <AggregateApiModelAssociationModal
+        open={Boolean(associationApiId)}
+        onOpenChange={(open) => {
+          if (!open && !associatingModels) {
+            setAssociationApiId(null);
+            setAssociationItems([]);
+          }
+        }}
+        aggregateApi={associationApi}
+        items={associationItems}
+        isSaving={associatingModels}
+        onAssociate={associateModels}
       />
 
       <ConfirmDialog

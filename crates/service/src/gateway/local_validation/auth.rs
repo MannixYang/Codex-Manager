@@ -40,7 +40,7 @@ pub(super) fn load_active_api_key(
     debug: bool,
 ) -> Result<ApiKey, super::LocalValidationError> {
     let key_hash = hash_platform_key(platform_key);
-    let api_key = storage.find_api_key_by_hash(&key_hash).map_err(|err| {
+    let api_key = crate::apikey::remote::find_by_hash(storage, &key_hash).map_err(|err| {
         super::LocalValidationError::new(
             500,
             crate::gateway::bilingual_error("读取存储失败", format!("storage read failed: {err}")),
@@ -61,6 +61,35 @@ pub(super) fn load_active_api_key(
         ));
     };
 
+    ensure_active_api_key(storage, api_key, request_url, debug)
+}
+
+pub(super) fn load_active_api_key_by_id(
+    storage: &Storage,
+    key_id: &str,
+    request_url: &str,
+) -> Result<ApiKey, super::LocalValidationError> {
+    let api_key = crate::apikey::remote::find_by_id(storage, key_id).map_err(|err| {
+        super::LocalValidationError::new(
+            500,
+            crate::gateway::bilingual_error("读取存储失败", format!("storage read failed: {err}")),
+        )
+    })?;
+    let Some(api_key) = api_key else {
+        return Err(super::LocalValidationError::new(
+            403,
+            crate::gateway::bilingual_error("API Key 不存在", "api key not found"),
+        ));
+    };
+    ensure_active_api_key(storage, api_key, request_url, false)
+}
+
+fn ensure_active_api_key(
+    storage: &Storage,
+    api_key: ApiKey,
+    request_url: &str,
+    debug: bool,
+) -> Result<ApiKey, super::LocalValidationError> {
     if api_key.status != "active" {
         if debug {
             log::warn!(
@@ -75,51 +104,58 @@ pub(super) fn load_active_api_key(
         ));
     }
 
-    if let Some(limits) = storage
-        .find_api_key_quota_limits(&api_key.id)
-        .map_err(|err| {
+    if let Some(limit) = crate::apikey::remote::quota(storage, &api_key.id).map_err(|err| {
+        super::LocalValidationError::new(
+            500,
+            crate::gateway::bilingual_error("读取存储失败", format!("storage read failed: {err}")),
+        )
+    })? {
+        let used = crate::apikey::remote::token_usage(storage, &api_key.id).map_err(|err| {
             super::LocalValidationError::new(
                 500,
                 crate::gateway::bilingual_error(
-                    "读取存储失败",
-                    format!("storage read failed: {err}"),
+                    "读取用量失败",
+                    format!("read api key usage failed: {err}"),
                 ),
             )
-        })?
-    {
-        if let Some(limit) = limits.quota_limit_tokens {
-            let used = storage
-                .api_key_total_token_usage(&api_key.id)
-                .map_err(|err| {
-                    super::LocalValidationError::new(
-                        500,
-                        crate::gateway::bilingual_error(
-                            "读取用量失败",
-                            format!("read api key usage failed: {err}"),
-                        ),
-                    )
-                })?;
-            if used >= limit {
-                if debug {
-                    log::warn!(
-                        "event=gateway_auth_quota_exhausted path={} status=429 key_id={} used={} limit={}",
-                        request_url,
-                        api_key.id,
-                        used,
-                        limit
-                    );
-                }
-                return Err(super::LocalValidationError::new(
-                    429,
-                    crate::gateway::bilingual_error(
-                        "API Key 额度已用尽",
-                        format!("api key quota exhausted: used {used}, limit {limit}"),
-                    ),
-                ));
+        })?;
+        if limit > 0 && used >= limit {
+            if debug {
+                log::warn!(
+                    "event=gateway_auth_quota_exhausted path={} status=429 key_id={} used={} limit={}",
+                    request_url,
+                    api_key.id,
+                    used,
+                    limit
+                );
             }
+            return Err(super::LocalValidationError::new(
+                429,
+                crate::gateway::bilingual_error(
+                    "API Key 额度已用尽",
+                    format!("api key quota exhausted: used {used}, limit {limit}"),
+                ),
+            ));
         }
+    }
 
-        if let Some(limit) = limits.quota_limit_usd {
+    // Cost quotas are currently persisted by the SQLite backend. Keep this
+    // guard for desktop mode while the SeaORM service backend exposes token
+    // quotas through its remote repository.
+    if !crate::storage_helpers::seaorm_enabled() {
+        if let Some(limit) = storage
+            .find_api_key_quota_limits(&api_key.id)
+            .map_err(|err| {
+                super::LocalValidationError::new(
+                    500,
+                    crate::gateway::bilingual_error(
+                        "读取存储失败",
+                        format!("storage read failed: {err}"),
+                    ),
+                )
+            })?
+            .and_then(|limits| limits.quota_limit_usd)
+        {
             let used = storage
                 .api_key_total_estimated_cost_usd(&api_key.id)
                 .map_err(|err| {

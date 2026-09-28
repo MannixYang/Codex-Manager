@@ -3,8 +3,8 @@
 import type { MessageCatalog } from "../types";
 
 export const EN_DASHBOARD_MESSAGES: MessageCatalog = {
-  "CodexManager 无法统计 CLI 请求日志和用量。":
-    "CodexManager cannot collect CLI request logs or usage.",
+  "本机 Codex 的直连请求不会经过网关；下方仍展示 CodexManager 已记录的网关流量。":
+    "Direct requests from Codex on this machine bypass the gateway; the data below still shows gateway traffic recorded by CodexManager.",
   "OpenAI 账号今日消耗": "OpenAI account usage today",
   "OpenAI 账号区间消耗": "OpenAI account usage in range",
   "Top Key": "Top key",
@@ -74,19 +74,23 @@ export const EN_DASHBOARD_MESSAGES: MessageCatalog = {
   "暂无聚合 API 消耗": "No aggregate API usage yet",
   最近: "Recent",
   "最近 14 天": "Last 14 days",
+  "最近 1 天": "Last 24 hours",
   "最近 30 天": "Last 30 days",
+  "最近 3 天": "Last 3 days",
   "最近 7 天": "Last 7 days",
   "最近 8 条个人 Key 请求": "Latest 8 personal key requests",
   最近使用: "Last used",
   未启用扣费: "Billing not enabled",
   查看全部: "View all",
   "核心服务连接后会自动刷新。": "It will refresh automatically after the core service connects.",
+  当天: "Today",
   模型额度池概览: "Model quota pool overview",
   用量趋势: "Usage trend",
   管理员用量分析: "Admin usage analytics",
   管理员用量分析暂不可用: "Admin usage analytics is temporarily unavailable",
   管理员用量分析读取失败: "Failed to load admin usage analytics",
   "缓存 / 推理": "Cached / reasoning",
+  缓存命中率: "Cache hit rate",
   "聚合 API 今日消耗": "Aggregate API usage today",
   "聚合 API 区间消耗": "Aggregate API usage in range",
   自定义区间: "Custom range",

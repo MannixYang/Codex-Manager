@@ -19,7 +19,7 @@ cargo build -p codexmanager-web --release
 cargo build -p codexmanager-start --release
 
 # Bundle frontend static assets into codexmanager-web (single-binary mode)
-pnpm -C apps run build
+pnpm -C apps run build:desktop
 cargo build -p codexmanager-web --release --features embedded-ui
 ```
 
@@ -43,12 +43,25 @@ The unified release workflow is `.github/workflows/release-all.yml`. Pushing a `
 - Purpose: publish Desktop + Service artifacts for all supported platforms in one run
 - Build targets: `Windows`, `macOS (dmg)`, `Linux`
 - The frontend `dist` is built once, then reused by the packaging jobs for each platform
+- Desktop and Service builds run concurrently for all five platform targets. Service jobs also stage the Web packages and Linux x86_64 Docker archive; publishing waits for both build groups.
+- Desktop caches use the `apps/src-tauri` workspace and Service caches use the root workspace, with separate keys to prevent cleanup across different dependency graphs.
 - Inputs:
   - `mode`: defaults to `build-and-publish`, options: `build-and-publish | build-artifacts | publish-artifacts`
   - `tag`: required
   - `ref`: defaults to `main`
   - `prerelease`: defaults to `auto`, options: `auto | true | false`
 - Behavior: packages and publishes artifacts only; it no longer includes server-side test gates
+
+### Cache reuse across versions
+
+After pushing the verified commit to `main`, dispatch from `main` with the build ref pinned to that commit:
+
+```powershell
+$releaseCommit = git rev-parse HEAD
+gh workflow run release-all.yml --ref main -f mode=build-and-publish -f tag=v0.6.0 -f ref=$releaseCommit -f prerelease=false
+```
+
+Do not also push the same release tag: publishing creates the tag and Release after successful builds. Caches saved on the default branch are available to later branch and tag releases; caches saved only under one version tag cannot be reused directly by other tags. Initial builds, toolchain changes, and cache eviction can still require cold builds.
 
 ## Release artifacts
 
@@ -82,12 +95,12 @@ pwsh -NoLogo -NoProfile -File scripts/rebuild.ps1 -Bundle nsis -CleanDist -Porta
 pwsh -NoLogo -NoProfile -File scripts/rebuild.ps1 `
   -AllPlatforms `
   -GitRef main `
-  -ReleaseTag v0.1.9 `
+  -ReleaseTag v0.6.0 `
   -GithubToken <token>
 
 # Force a pre-release
 pwsh -NoLogo -NoProfile -File scripts/rebuild.ps1 `
-  -AllPlatforms -GitRef main -ReleaseTag v0.1.9-beta.1 -GithubToken <token> -Prerelease true
+  -AllPlatforms -GitRef main -ReleaseTag v0.6.0-beta.1 -GithubToken <token> -Prerelease true
 ```
 
 ### Main parameters
@@ -108,26 +121,16 @@ pwsh -NoLogo -NoProfile -File scripts/rebuild.ps1 `
 - `-TimeoutMin <n>`: timeout in minutes, default `60`
 - `-DryRun`: print the execution plan only
 
-## `scripts/bump-version.ps1`
-```powershell
-pwsh -NoLogo -NoProfile -File scripts/bump-version.ps1 -Version 0.1.9
-```
+## Version synchronization
 
-This updates:
-- the workspace version in the root `Cargo.toml`
-- `apps/src-tauri/Cargo.toml`
-- `apps/src-tauri/tauri.conf.json`
+The repository no longer contains `scripts/bump-version.ps1`. Before a release, follow the checklist in [Release and Artifacts](release-and-artifacts.md) and verify the versions in the root `Cargo.toml`, `apps/package.json`, `apps/src-tauri/Cargo.toml`, `apps/src-tauri/tauri.conf.json`, and both `Cargo.lock` files.
 
 ## Protocol regression probe
 ```powershell
-pwsh -NoLogo -NoProfile -File scripts/tests/gateway_regression_suite.ps1 `
-  -Base http://localhost:48760 -ApiKey <key> -Model gpt-5.3-codex
+cargo test -p codexmanager-service gateway --offline -- --test-threads=1
 ```
 
-It runs the following in sequence:
-- `chat_tools_hit_probe.ps1`
-- `chat_tools_hit_probe.ps1 -Stream`
-- `codex_stream_probe.ps1`
+This runs the Service gateway regression tests. The old `scripts/tests/gateway_regression_suite.ps1`, `chat_tools_hit_probe.ps1`, and `codex_stream_probe.ps1` probes have been removed from the repository.
 
 ## Related documents
 - Release and artifacts: [Release and Artifacts](release-and-artifacts.md)

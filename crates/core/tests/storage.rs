@@ -529,6 +529,7 @@ fn delete_aggregate_api_removes_aggregate_model_source_routes() {
             auth_params_json: None,
             action: None,
             model_override: None,
+            user_agent: None,
             status: "active".to_string(),
             created_at: now,
             updated_at: now,
@@ -598,7 +599,7 @@ fn delete_aggregate_api_removes_aggregate_model_source_routes() {
         })
         .expect("upsert non-aggregate source model");
     let mut managed_model = storage
-        .get_managed_model_v2("gpt-5.4-mini")
+        .get_managed_model_v2("gpt-6-luna")
         .expect("get managed model")
         .expect("seeded managed model");
     managed_model.routes = vec![
@@ -615,7 +616,7 @@ fn delete_aggregate_api_removes_aggregate_model_source_routes() {
             id: String::new(),
             source_kind: "account_pool".to_string(),
             source_id: "default".to_string(),
-            upstream_model: "gpt-5.4-mini".to_string(),
+            upstream_model: "gpt-6-luna".to_string(),
             enabled: true,
             priority: 0,
             weight: 1,
@@ -661,7 +662,7 @@ fn delete_aggregate_api_removes_aggregate_model_source_routes() {
         "legacy model preferences are read-only during V2 cutover"
     );
     let managed_model = storage
-        .get_managed_model_v2("gpt-5.4-mini")
+        .get_managed_model_v2("gpt-6-luna")
         .expect("get managed model after aggregate deletion")
         .expect("managed model remains");
     assert_eq!(managed_model.routes.len(), 1);
@@ -1361,6 +1362,66 @@ fn storage_updates_account_status_only_when_changed() {
     assert_eq!(loaded.status, "inactive");
 }
 
+#[test]
+fn storage_updates_account_status_only_when_observed_context_still_matches() {
+    let storage = Storage::open_in_memory().expect("open in memory");
+    storage.init().expect("init schema");
+    let observed_updated_at = 1_700_000_000;
+    storage
+        .insert_account(&Account {
+            id: "acc-context-cas".to_string(),
+            label: "context cas".to_string(),
+            issuer: "https://auth.openai.com".to_string(),
+            chatgpt_account_id: Some("acct_context_cas".to_string()),
+            workspace_id: None,
+            group_name: None,
+            sort: 0,
+            status: "active".to_string(),
+            created_at: observed_updated_at,
+            updated_at: observed_updated_at,
+        })
+        .expect("insert account");
+
+    assert!(storage
+        .update_account_status_if_context_matches(
+            "acc-context-cas",
+            "active",
+            observed_updated_at,
+            "inactive",
+        )
+        .expect("matching context update"));
+    let changed = storage
+        .find_account_by_id("acc-context-cas")
+        .expect("find account")
+        .expect("account exists");
+    assert_eq!(changed.status, "inactive");
+    assert!(changed.updated_at > observed_updated_at);
+
+    assert!(!storage
+        .update_account_status_if_context_matches(
+            "acc-context-cas",
+            "active",
+            observed_updated_at,
+            "banned",
+        )
+        .expect("stale status update"));
+    assert!(!storage
+        .update_account_status_if_context_matches(
+            "acc-context-cas",
+            "inactive",
+            observed_updated_at,
+            "banned",
+        )
+        .expect("stale timestamp update"));
+    assert_eq!(
+        storage
+            .find_account_status_by_id("acc-context-cas")
+            .expect("read final status")
+            .as_deref(),
+        Some("inactive")
+    );
+}
+
 /// 函数 `storage_gateway_candidates_exclude_unavailable_or_missing_token_accounts`
 ///
 /// 作者: gaohongshun
@@ -2025,6 +2086,7 @@ fn request_token_stats_rollups_use_owner_and_actual_source_precedence() {
                 auth_params_json: None,
                 action: None,
                 model_override: None,
+                user_agent: None,
                 status: "active".to_string(),
                 created_at: base,
                 updated_at: base,

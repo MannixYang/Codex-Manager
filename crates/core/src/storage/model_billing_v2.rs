@@ -36,6 +36,9 @@ pub struct ChargeComputationV2 {
 pub struct ChargeSnapshotInputV2 {
     pub request_log_id: i64,
     pub model_slug: String,
+    /// Optional catalog slug used for price lookup while preserving `model_slug` in the snapshot.
+    #[serde(default)]
+    pub pricing_model_slug: Option<String>,
     pub usage_source: String,
     pub input_tokens: i64,
     pub cached_input_tokens: i64,
@@ -228,7 +231,7 @@ impl Storage {
             params![HARDENING_MIGRATION_VERSION, now_ts()],
         )?;
         tx.commit()?;
-        if let Some(migrations) = self.applied_migrations.borrow_mut().as_mut() {
+        if let Some(migrations) = self.migration_cache().as_mut() {
             migrations.insert(HARDENING_MIGRATION_VERSION.to_string());
         }
         Ok(())
@@ -308,11 +311,17 @@ impl Storage {
             tx.commit()?;
             return Ok(existing);
         }
+        let pricing_model_slug = input
+            .pricing_model_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|slug| !slug.is_empty())
+            .unwrap_or_else(|| input.model_slug.trim());
         let price_status: Option<String> = tx
             .query_row(
                 "SELECT p.price_status FROM models m JOIN model_prices p ON p.model_id=m.id
                  WHERE m.slug=?1 COLLATE NOCASE",
-                [input.model_slug.trim()],
+                [pricing_model_slug],
                 |row| row.get(0),
             )
             .optional()?;
@@ -331,7 +340,7 @@ impl Storage {
                     t.output_microusd_per_1m
              FROM models m JOIN model_price_tiers t ON t.model_id=m.id AND t.min_input_tokens<=?2
              WHERE m.slug=?1 COLLATE NOCASE ORDER BY t.min_input_tokens DESC LIMIT 1",
-            params![input.model_slug.trim(), input.input_tokens],
+            params![pricing_model_slug, input.input_tokens],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -527,6 +536,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_can_preserve_request_alias_while_using_catalog_pricing() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.init().unwrap();
+        storage.conn.execute("INSERT INTO request_logs(request_path,method,model,created_at) VALUES('/v1/responses','POST','gpt-reserve',1)",[]).unwrap();
+
+        let snapshot = storage
+            .record_charge_snapshot_v2(&ChargeSnapshotInputV2 {
+                request_log_id: storage.conn.last_insert_rowid(),
+                model_slug: "gpt-reserve".into(),
+                pricing_model_slug: Some("gpt-5.6-luna".into()),
+                usage_source: "actual".into(),
+                input_tokens: 1_000,
+                output_tokens: 1_000,
+                rate_multiplier_millis: 1_000,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(snapshot.model_slug, "gpt-reserve");
+        assert_eq!(snapshot.base_cost_microusd, 1_400);
+    }
+
+    #[test]
     fn extreme_integer_inputs_return_an_error_without_panicking() {
         let tier = ModelPriceTierV2 {
             min_input_tokens: 0,
@@ -545,11 +577,11 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         storage.init().unwrap();
         let (_, low) = storage
-            .select_model_price_tier_v2("gpt-5.4", 271_999)
+            .select_model_price_tier_v2("gpt-5.5", 271_999)
             .unwrap()
             .unwrap();
         let (_, high) = storage
-            .select_model_price_tier_v2("gpt-5.4", 272_000)
+            .select_model_price_tier_v2("gpt-5.5", 272_000)
             .unwrap()
             .unwrap();
         assert_eq!(low.min_input_tokens, 0);
@@ -584,13 +616,41 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("model_price_missing"));
-        input.model_slug = "gpt-5.4-mini".into();
+        input.model_slug = "gpt-6-luna".into();
         input.input_tokens = 10;
         input.cached_input_tokens = 20;
         let first = storage.record_charge_snapshot_v2(&input).unwrap();
         let second = storage.record_charge_snapshot_v2(&input).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.cached_input_tokens, 10);
+    }
+
+    #[test]
+    fn image25_composite_input_prices_do_not_create_unified_charge_snapshots() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.init().unwrap();
+
+        for slug in ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"] {
+            storage.conn.execute("INSERT INTO request_logs(request_path,method,model,created_at) VALUES('/v1/images/generations','POST',?1,1)",[slug]).unwrap();
+            let request_log_id = storage.conn.last_insert_rowid();
+            let error = storage
+                .record_charge_snapshot_v2(&ChargeSnapshotInputV2 {
+                    request_log_id,
+                    model_slug: slug.into(),
+                    usage_source: "actual".into(),
+                    input_tokens: 1_000,
+                    cached_input_tokens: 100,
+                    output_tokens: 2_000,
+                    rate_multiplier_millis: 1_000,
+                    ..Default::default()
+                })
+                .expect_err("mixed text/image pricing must not use one input rate");
+            assert!(error.to_string().contains("model_price_missing"));
+            assert!(storage
+                .get_charge_snapshot_v2(request_log_id)
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]
@@ -610,7 +670,7 @@ mod tests {
         let request_log_id = storage.conn.last_insert_rowid();
         let input = ChargeSnapshotInputV2 {
             request_log_id,
-            model_slug: "gpt-5.4-mini".into(),
+            model_slug: "gpt-6-luna".into(),
             usage_source: "estimated".into(),
             input_tokens: 100,
             cached_input_tokens: 0,
@@ -664,7 +724,7 @@ mod tests {
         let error = storage
             .record_charge_snapshot_v2(&ChargeSnapshotInputV2 {
                 request_log_id,
-                model_slug: "gpt-5.4-mini".into(),
+                model_slug: "gpt-6-luna".into(),
                 usage_source: "actual".into(),
                 input_tokens: 1_000,
                 cached_input_tokens: 0,

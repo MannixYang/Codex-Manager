@@ -4,7 +4,6 @@ import {
   useEffect,
   useMemo,
   useState,
-  type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from "react";
 import {
@@ -71,9 +70,11 @@ import { useMemberDashboardSummary } from "@/hooks/useMemberDashboardSummary";
 import { usePageTransitionReady } from "@/hooks/usePageTransitionReady";
 import { useRuntimeCapabilities } from "@/hooks/useRuntimeCapabilities";
 import { useCodexProfileModeStatus } from "@/hooks/useCodexProfileModeStatus";
+import { useDesktopPageActive } from "@/hooks/useDesktopPageActive";
 import {
   estimateChartYAxisWidth,
   formatCompactTokenAmount,
+  formatPercent,
 } from "@/lib/dashboard/format";
 import type { AppLocale } from "@/lib/i18n/config";
 import { useI18n } from "@/lib/i18n/provider";
@@ -108,7 +109,14 @@ interface MetricCardProps {
   valueClassName?: string;
 }
 
-type AdminUsageRangePreset = "7d" | "14d" | "30d" | "custom";
+type AdminUsageRangePreset =
+  | "today"
+  | "1d"
+  | "3d"
+  | "7d"
+  | "14d"
+  | "30d"
+  | "custom";
 
 interface AdminUsageRangeValue {
   startTs: number | null;
@@ -172,6 +180,32 @@ function buildAdminUsagePresetRange(
   localDayStartTs: number,
   localDayEndTs: number,
 ): AdminUsageRangeValue {
+  if (preset === "today") {
+    return {
+      startTs: localDayStartTs,
+      endTs: localDayEndTs,
+      startInput: formatDateInputValueFromSeconds(localDayStartTs),
+      endInput: formatDateInputValueFromSeconds(
+        Math.max(localDayStartTs, localDayEndTs - 1),
+      ),
+    };
+  }
+
+  if (preset === "1d" || preset === "3d") {
+    const endTs = Math.min(Math.floor(Date.now() / 1000), localDayEndTs);
+    const startTs = Math.max(
+      0,
+      endTs - (preset === "1d" ? 1 : 3) * 86_400,
+    );
+
+    return {
+      startTs,
+      endTs,
+      startInput: formatDateInputValueFromSeconds(startTs),
+      endInput: formatDateInputValueFromSeconds(endTs),
+    };
+  }
+
   const days = preset === "14d" ? 14 : preset === "30d" ? 30 : 7;
   const todayStart = new Date(localDayStartTs * 1000);
   const startDate = new Date(
@@ -310,45 +344,6 @@ function DashboardInitialSkeleton() {
       <div className="grid gap-6 md:grid-cols-2">
         <Skeleton className="h-72 w-full rounded-xl" />
         <Skeleton className="h-72 w-full rounded-xl" />
-      </div>
-    </div>
-  );
-}
-
-function DirectModeUnavailable({
-  active,
-  children,
-  className,
-}: {
-  active: boolean;
-  children: ReactNode;
-  className?: string;
-}) {
-  const { t } = useI18n();
-  if (!active) return <>{children}</>;
-
-  return (
-    <div className={cn("relative overflow-hidden rounded-xl", className)}>
-      <div className="pointer-events-none select-none opacity-60 blur-[1px] grayscale">
-        {children}
-      </div>
-      <div className="absolute inset-0 z-10 flex items-center justify-center bg-background/45 p-4 backdrop-blur-sm">
-        <div className="grid max-w-md justify-items-center gap-3 rounded-2xl border border-amber-500/40 bg-background/80 px-5 py-4 text-center shadow-lg shadow-amber-500/10">
-          <div>
-            <div className="text-sm font-semibold text-amber-700 dark:text-amber-200">
-              {t("账号直连模式下不可用")}
-            </div>
-            <div className="mt-1 text-xs text-muted-foreground">
-              {t("切换到本地网关后可统计请求日志、Token 和费用")}
-            </div>
-          </div>
-          <a
-            href={buildStaticRouteUrl("/platform-mode")}
-            className="inline-flex h-8 items-center justify-center rounded-lg bg-primary px-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-          >
-            {t("去切换为本地网关")}
-          </a>
-        </div>
       </div>
     </div>
   );
@@ -663,6 +658,13 @@ function AdminUsageAnalyticsCard({
   const rangeUsage = isTodayOnlyRange
     ? summary.todayUsage
     : sumDashboardTokenUsages(summary.dailyUsage.map((item) => item.usage));
+  const rangeCacheHitRate =
+    rangeUsage.inputTokens > 0
+      ? Math.min(
+          100,
+          (Math.max(0, rangeUsage.cachedInputTokens) / rangeUsage.inputTokens) * 100,
+        )
+      : null;
   const hasZoomWindow =
     summary.modelUsage.length === 0 &&
     summary.dailyUsage.length > 1 &&
@@ -705,6 +707,9 @@ function AdminUsageAnalyticsCard({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectGroup>
+                    <SelectItem value="today">{t("当天")}</SelectItem>
+                    <SelectItem value="1d">{t("最近 1 天")}</SelectItem>
+                    <SelectItem value="3d">{t("最近 3 天")}</SelectItem>
                     <SelectItem value="7d">{t("最近 7 天")}</SelectItem>
                     <SelectItem value="14d">{t("最近 14 天")}</SelectItem>
                     <SelectItem value="30d">{t("最近 30 天")}</SelectItem>
@@ -805,6 +810,9 @@ function AdminUsageAnalyticsCard({
               {formatCompactTokenAmount(rangeUsage.cachedInputTokens)} /{" "}
               {formatCompactTokenAmount(rangeUsage.reasoningOutputTokens)}
             </div>
+            <div className="text-muted-foreground">
+              {t("缓存命中率")} {formatPercent(rangeCacheHitRate)}
+            </div>
           </div>
         </div>
       </CardContent>
@@ -813,6 +821,7 @@ function AdminUsageAnalyticsCard({
 }
 
 function AdminDashboard() {
+  const isPageActive = useDesktopPageActive("/");
   const { stats, isLoading, isServiceReady } = useDashboardStats({
     requestLogLimit: 0,
     includeAccountHints: false,
@@ -824,7 +833,7 @@ function AdminDashboard() {
     includeAccountDetails: false,
   });
   const { isDirectAccountMode } = useCodexProfileModeStatus({
-    enabled: true,
+    enabled: isPageActive,
     refetchIntervalMs: 10_000,
   });
   const localDayRange = useLocalDayRange();
@@ -840,7 +849,7 @@ function AdminDashboard() {
       endInput: "",
     });
   const [adminUsageGranularity, setAdminUsageGranularity] =
-    useState<AdminUsageGranularity>("day");
+    useState<AdminUsageGranularity>("hour");
 
   useEffect(() => {
     if (adminUsageRangePreset === "custom") {
@@ -921,53 +930,50 @@ function AdminDashboard() {
         isLoading={isLoading}
       />
 
-      <DirectModeUnavailable active={isDirectAccountMode}>
-        <AdminUsageAnalyticsCard
-          summary={adminUsageSummary}
-          isLoading={isLoading || isAdminUsageLoading}
-          isRefreshing={isAdminUsageFetching && !isAdminUsageLoading}
-          isError={isAdminUsageError}
-          rangePreset={adminUsageRangePreset}
-          rangeStartInput={adminUsageRangeStartInput}
-          rangeEndInput={adminUsageRangeEndInput}
-          onRangePresetChange={(preset) => {
-            setAdminUsageRangePreset(preset);
-            if (preset === "custom") {
-              return;
-            }
-            const nextRange = buildAdminUsagePresetRange(
-              preset,
-              localDayRange.dayStartTs,
-              localDayRange.dayEndTs,
-            );
-            setAdminUsageRangeStartInput(nextRange.startInput);
-            setAdminUsageRangeEndInput(nextRange.endInput);
-            setAdminUsageRangeParams(nextRange);
-          }}
-          onRangeStartInputChange={setAdminUsageRangeStartInput}
-          onRangeEndInputChange={setAdminUsageRangeEndInput}
-          onApplyCustomRange={() => {
-            const startTs = parseDateInputStartTs(adminUsageRangeStartInput);
-            const endTs = parseDateInputEndTs(adminUsageRangeEndInput);
-            if (startTs == null || endTs == null || endTs <= startTs) {
-              return;
-            }
-            if (endTs - startTs > 31 * 86_400) {
-              setAdminUsageGranularity("day");
-            }
-            setAdminUsageRangeParams({
-              startTs,
-              endTs,
-              startInput: adminUsageRangeStartInput,
-              endInput: adminUsageRangeEndInput,
-            });
-          }}
-          isCustomRangeInvalid={isCustomAdminUsageRangeInvalid}
-          granularity={adminUsageGranularity}
-          onGranularityChange={setAdminUsageGranularity}
-        />
-      </DirectModeUnavailable>
-
+      <AdminUsageAnalyticsCard
+        summary={adminUsageSummary}
+        isLoading={isLoading || isAdminUsageLoading}
+        isRefreshing={isAdminUsageFetching && !isAdminUsageLoading}
+        isError={isAdminUsageError}
+        rangePreset={adminUsageRangePreset}
+        rangeStartInput={adminUsageRangeStartInput}
+        rangeEndInput={adminUsageRangeEndInput}
+        onRangePresetChange={(preset) => {
+          setAdminUsageRangePreset(preset);
+          if (preset === "custom") {
+            return;
+          }
+          const nextRange = buildAdminUsagePresetRange(
+            preset,
+            localDayRange.dayStartTs,
+            localDayRange.dayEndTs,
+          );
+          setAdminUsageRangeStartInput(nextRange.startInput);
+          setAdminUsageRangeEndInput(nextRange.endInput);
+          setAdminUsageRangeParams(nextRange);
+        }}
+        onRangeStartInputChange={setAdminUsageRangeStartInput}
+        onRangeEndInputChange={setAdminUsageRangeEndInput}
+        onApplyCustomRange={() => {
+          const startTs = parseDateInputStartTs(adminUsageRangeStartInput);
+          const endTs = parseDateInputEndTs(adminUsageRangeEndInput);
+          if (startTs == null || endTs == null || endTs <= startTs) {
+            return;
+          }
+          if (endTs - startTs > 31 * 86_400) {
+            setAdminUsageGranularity("day");
+          }
+          setAdminUsageRangeParams({
+            startTs,
+            endTs,
+            startInput: adminUsageRangeStartInput,
+            endInput: adminUsageRangeEndInput,
+          });
+        }}
+        isCustomRangeInvalid={isCustomAdminUsageRangeInvalid}
+        granularity={adminUsageGranularity}
+        onGranularityChange={setAdminUsageGranularity}
+      />
     </div>
   );
 }

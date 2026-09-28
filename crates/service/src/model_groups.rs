@@ -1,3 +1,7 @@
+#[path = "model_groups_injected.rs"]
+pub(crate) mod injected;
+#[path = "model_groups_seaorm.rs"]
+mod seaorm;
 use std::collections::{HashMap, HashSet};
 
 use codexmanager_core::rpc::types::{
@@ -102,6 +106,9 @@ fn result_from_storage(storage: &Storage) -> Result<ModelGroupListResult, String
 }
 
 pub(crate) fn read_model_groups() -> Result<ModelGroupListResult, String> {
+    if storage_helpers::seaorm_enabled() {
+        return storage_helpers::seaorm_block_on(seaorm::list);
+    }
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     result_from_storage(&storage)
@@ -110,6 +117,9 @@ pub(crate) fn read_model_groups() -> Result<ModelGroupListResult, String> {
 pub(crate) fn upsert_model_group(
     params: ModelGroupUpsertParams,
 ) -> Result<ModelGroupEntry, String> {
+    if storage_helpers::seaorm_enabled() {
+        return storage_helpers::seaorm_block_on(move |s| seaorm::upsert(s, params));
+    }
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let id = normalize_optional_text(params.id.as_deref()).unwrap_or_else(|| generate_id("mg", 8));
@@ -149,6 +159,10 @@ pub(crate) fn upsert_model_group(
 }
 
 pub(crate) fn delete_model_group(id: &str) -> Result<ModelGroupListResult, String> {
+    if storage_helpers::seaorm_enabled() {
+        let id = id.to_owned();
+        return storage_helpers::seaorm_block_on(move |s| seaorm::delete(s, id));
+    }
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let group = storage
@@ -167,14 +181,23 @@ pub(crate) fn delete_model_group(id: &str) -> Result<ModelGroupListResult, Strin
 pub(crate) fn set_model_group_models(
     params: ModelGroupModelsSetParams,
 ) -> Result<ModelGroupListResult, String> {
+    if storage_helpers::seaorm_enabled() {
+        return storage_helpers::seaorm_block_on(move |s| seaorm::models(s, params));
+    }
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let group_id = normalize_optional_text(Some(params.group_id.as_str()))
         .ok_or_else(|| "模型组 ID 不能为空".to_string())?;
-    let _ = storage
+    let group = storage
         .find_model_group(group_id.as_str())
         .map_err(|err| format!("read model group failed: {err}"))?
         .ok_or_else(|| "模型组不存在".to_string())?;
+    if group.is_default {
+        storage
+            .replace_model_group_models_v2(group_id.as_str(), &[])
+            .map_err(|err| format!("save model group models V2 failed: {err}"))?;
+        return result_from_storage(&storage);
+    }
     let now = now_ts();
     let mut seen = HashSet::new();
     let mut requested_slugs = Vec::new();
@@ -221,6 +244,9 @@ pub(crate) fn set_model_group_models(
 pub(crate) fn set_model_group_users(
     params: ModelGroupUsersSetParams,
 ) -> Result<ModelGroupListResult, String> {
+    if storage_helpers::seaorm_enabled() {
+        return storage_helpers::seaorm_block_on(move |s| seaorm::users(s, params));
+    }
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let group_id = normalize_optional_text(Some(params.group_id.as_str()))
@@ -285,6 +311,13 @@ pub(crate) fn resolve_api_key_model_group_access(
     key_id: &str,
     platform_model_slug: &str,
 ) -> Result<Option<ModelGroupAccess>, String> {
+    if storage_helpers::seaorm_enabled() {
+        let key = key_id.to_owned();
+        let slug = platform_model_slug.to_owned();
+        return storage_helpers::seaorm_block_on(move |s| seaorm::access(s, key, slug));
+    }
+    let requested_model_slug = platform_model_slug.trim();
+    let catalog_model_slug = crate::models_v2::policy_catalog_slug(requested_model_slug);
     let owner = storage
         .find_api_key_owner(key_id)
         .map_err(|err| format!("read api key owner failed: {err}"))?;
@@ -305,11 +338,11 @@ pub(crate) fn resolve_api_key_model_group_access(
         return Err("API Key 归属用户已停用".to_string());
     }
     let access = storage
-        .resolve_model_group_access_for_user_v2(user_id, platform_model_slug, now_ts())
+        .resolve_model_group_access_for_user_v2(user_id, catalog_model_slug, now_ts())
         .map_err(|err| format!("read model group access failed: {err}"))?;
     match access {
         Some(access) => Ok(Some(access)),
-        None => Err(format!("model_not_allowed: {platform_model_slug}")),
+        None => Err(format!("model_not_allowed: {requested_model_slug}")),
     }
 }
 
@@ -317,6 +350,10 @@ pub(crate) fn allowed_model_slugs_for_api_key(
     storage: &Storage,
     key_id: &str,
 ) -> Result<Option<HashSet<String>>, String> {
+    if storage_helpers::seaorm_enabled() {
+        let key = key_id.to_owned();
+        return storage_helpers::seaorm_block_on(move |s| seaorm::allowed(s, key));
+    }
     let owner = storage
         .find_api_key_owner(key_id)
         .map_err(|err| format!("read api key owner failed: {err}"))?;

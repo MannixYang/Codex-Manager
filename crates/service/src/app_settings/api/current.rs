@@ -17,11 +17,12 @@ use super::{
     current_gateway_sse_keepalive_enabled, current_gateway_sse_keepalive_interval_ms,
     current_gateway_thread_aware_account_distribution_enabled,
     current_gateway_upstream_proxy_bypass_hosts, current_gateway_upstream_stream_timeout_ms,
-    current_gateway_upstream_total_timeout_ms, current_gateway_user_agent_version,
-    current_saved_service_addr, current_service_bind_mode, default_gateway_originator,
-    default_gateway_user_agent_version, env_override_catalog_value, env_override_reserved_keys,
-    env_override_unsupported_keys, normalize_optional_text, normalize_ui_appearance_preset,
-    normalize_ui_locale, normalize_ui_theme, normalize_ui_zoom_factor, parse_bool_with_default,
+    current_gateway_upstream_total_timeout_ms, current_gateway_user_agent,
+    current_gateway_user_agent_version, current_saved_service_addr, current_service_bind_mode,
+    default_gateway_originator, default_gateway_user_agent, default_gateway_user_agent_version,
+    env_override_catalog_value, env_override_reserved_keys, env_override_unsupported_keys,
+    normalize_optional_text, normalize_ui_appearance_preset, normalize_ui_locale,
+    normalize_ui_theme, normalize_ui_zoom_factor, parse_bool_with_default,
     residency_requirement_options, save_env_overrides_value, save_persisted_app_setting,
     save_persisted_bool_setting, sync_runtime_settings_from_storage,
     APP_SETTING_AUTHOR_SERVER_RECOMMENDATIONS_KEY, APP_SETTING_AUTHOR_SPONSORS_KEY,
@@ -48,18 +49,13 @@ use super::{
 
 const DEFAULT_FREE_ACCOUNT_MAX_MODEL_OPTIONS: &[&str] = &[
     "auto",
-    "gpt-5",
-    "gpt-5-codex",
-    "gpt-5-codex-mini",
-    "gpt-5.1",
-    "gpt-5.1-codex",
-    "gpt-5.1-codex-max",
-    "gpt-5.1-codex-mini",
-    "gpt-5.2",
-    "gpt-5.2-codex",
-    "gpt-5.3-codex",
-    "gpt-5.4-mini",
-    "gpt-5.4",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.5",
 ];
 
 /// 函数 `normalize_service_bind_mode_value`
@@ -220,6 +216,8 @@ fn current_app_settings_value_inner(
         current_gateway_thread_aware_account_distribution_enabled();
     let quota_guard = current_gateway_quota_guard();
     let gateway_originator = current_gateway_originator();
+    let gateway_user_agent = current_gateway_user_agent();
+    let gateway_user_agent_default = default_gateway_user_agent();
     let gateway_user_agent_version = current_gateway_user_agent_version();
     let gateway_originator_default = default_gateway_originator();
     let gateway_user_agent_version_default = default_gateway_user_agent_version();
@@ -389,6 +387,11 @@ fn current_app_settings_value_inner(
     });
     if let Some(object) = result.as_object_mut() {
         object.insert("zoomFactor".to_string(), zoom_factor.into());
+        object.insert("gatewayUserAgent".to_string(), gateway_user_agent.into());
+        object.insert(
+            "gatewayUserAgentDefault".to_string(),
+            gateway_user_agent_default.into(),
+        );
     }
     if let Some(object) = result.as_object_mut() {
         object.insert(
@@ -489,7 +492,11 @@ pub(super) fn current_author_content_value() -> Result<Value, String> {
 /// 返回函数执行结果
 fn load_free_account_max_model_options(current: &str) -> Vec<String> {
     let catalog = crate::storage_helpers::open_storage()
-        .and_then(|storage| storage.list_api_models_v2().ok())
+        .and_then(|storage| {
+            crate::account::remote_storage::AccountStorage::new(&storage)
+                .list_api_models_v2()
+                .ok()
+        })
         .unwrap_or_default();
     let known_current_is_non_text = catalog.iter().any(|model| {
         model.slug.eq_ignore_ascii_case(current.trim())
@@ -565,7 +572,10 @@ fn collect_free_account_max_model_options(current: &str, cached: &[String]) -> V
 /// 返回函数执行结果
 fn is_free_account_max_model_option(slug: &str) -> bool {
     let normalized = slug.trim().to_ascii_lowercase();
-    !normalized.is_empty() && normalized.starts_with("gpt-") && normalized != "gpt-5.4-pro"
+    !normalized.is_empty()
+        && normalized.starts_with("gpt-")
+        && normalized != "gpt-5.4-pro"
+        && !crate::gateway::is_obsolete_free_account_max_model(&normalized)
 }
 
 /// 函数 `persist_current_snapshot`
